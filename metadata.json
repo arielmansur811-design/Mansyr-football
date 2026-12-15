@@ -1,0 +1,6 @@
+{
+  "name": "FOOTBALL LEGENDS 2026",
+  "description": "3D browser football game inspired by PES 2021 and eFootball with 11v11 gameplay, realistic stadium, AI opponents, and real-time smartphone PlayStation-style controller via WebSocket.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

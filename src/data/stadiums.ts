@@ -1,0 +1,48 @@
+import { StadiumConfig } from '../types/game';
+
+export const STADIUMS: StadiumConfig[] = [
+  {
+    id: 'nusantara-arena',
+    name: 'Nusantara Grand Arena',
+    city: 'Jakarta',
+    capacity: '82,000',
+    turfPrimary: '#1f7a36',
+    turfSecondary: '#258c3f',
+    structureColor: '#1e293b',
+    accentColor: '#ef4444',
+    adBoardColor: '#dc2626',
+  },
+  {
+    id: 'estadio-solari',
+    name: 'Estadio Solari',
+    city: 'Madrid',
+    capacity: '85,400',
+    turfPrimary: '#1c7233',
+    turfSecondary: '#23863d',
+    structureColor: '#27272a',
+    accentColor: '#38bdf8',
+    adBoardColor: '#0284c7',
+  },
+  {
+    id: 'allianz-dome',
+    name: 'Bavaria Park Dome',
+    city: 'Munich',
+    capacity: '75,000',
+    turfPrimary: '#196f32',
+    turfSecondary: '#1f833c',
+    structureColor: '#334155',
+    accentColor: '#f59e0b',
+    adBoardColor: '#b91c1c',
+  },
+  {
+    id: 'tokyo-sky',
+    name: 'Tokyo Sky Stadium',
+    city: 'Tokyo',
+    capacity: '68,000',
+    turfPrimary: '#1a7538',
+    turfSecondary: '#208943',
+    structureColor: '#0f172a',
+    accentColor: '#10b981',
+    adBoardColor: '#059669',
+  },
+];

@@ -1,0 +1,110 @@
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { ControllerConnectModal } from './components/ControllerConnectModal';
+import { MainMenu } from './components/MainMenu';
+import { MatchView } from './components/MatchView';
+import { MobileController } from './components/MobileController';
+import { STADIUMS } from './data/stadiums';
+import { INITIAL_TEAMS } from './data/teams';
+import { useHostSocket } from './hooks/useHostSocket';
+import { ControllerInputState, MatchMode, MatchSettings, Team } from './types/game';
+
+export default function App() {
+  const controllerRoute = useMemo(() => {
+    const path = window.location.pathname;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code') ?? '';
+    return {
+      isController: path.startsWith('/controller'),
+      code,
+    };
+  }, []);
+
+  if (controllerRoute.isController) {
+    return <MobileController initialCode={controllerRoute.code} />;
+  }
+
+  return <DesktopGameApp />;
+}
+
+function DesktopGameApp() {
+  const [teams, setTeams] = useState<Team[]>(INITIAL_TEAMS);
+  const [homeTeam, setHomeTeam] = useState<Team>(INITIAL_TEAMS[0]);
+  const [awayTeam, setAwayTeam] = useState<Team>(INITIAL_TEAMS[1]);
+  const [settings, setSettings] = useState<MatchSettings>({
+    durationMinutes: 5,
+    timeOfDay: 'night',
+    difficulty: 'regular',
+    stadiumId: STADIUMS[0].id,
+    cameraPreset: 'pes_wide',
+    soundEnabled: true,
+  });
+
+  const [inMatch, setInMatch] = useState(false);
+  const [matchMode, setMatchMode] = useState<MatchMode>('kickoff');
+  const [showControllerModal, setShowControllerModal] = useState(false);
+
+  const remoteListenerRef = useRef<((input: ControllerInputState) => void) | null>(null);
+
+  const handleRemoteInput = useCallback((input: ControllerInputState) => {
+    remoteListenerRef.current?.(input);
+  }, []);
+
+  const { roomCode, connected, controllers, sendMatchState, sendHaptic } =
+    useHostSocket(handleRemoteInput);
+
+  const registerRemoteInputListener = useCallback(
+    (cb: ((input: ControllerInputState) => void) | null) => {
+      remoteListenerRef.current = cb;
+    },
+    [],
+  );
+
+  const handleStartMatch = (mode: MatchMode) => {
+    setMatchMode(mode);
+    setInMatch(true);
+  };
+
+  return (
+    <div className="w-full h-full bg-[#080B12] overflow-hidden">
+      {inMatch ? (
+        <MatchView
+          homeTeam={homeTeam}
+          awayTeam={awayTeam}
+          settings={settings}
+          mode={matchMode}
+          controllers={controllers}
+          registerRemoteInputListener={registerRemoteInputListener}
+          onSyncControllerState={sendMatchState}
+          onHapticEvent={sendHaptic}
+          onUpdateSettings={setSettings}
+          onOpenControllerModal={() => setShowControllerModal(true)}
+          onExitMatch={() => setInMatch(false)}
+        />
+      ) : (
+        <MainMenu
+          teams={teams}
+          homeTeam={homeTeam}
+          awayTeam={awayTeam}
+          settings={settings}
+          roomCode={roomCode}
+          controllers={controllers}
+          onSelectHomeTeam={setHomeTeam}
+          onSelectAwayTeam={setAwayTeam}
+          onAddTeam={(team) => setTeams((prev) => [...prev, team])}
+          onUpdateSettings={setSettings}
+          onStartMatch={handleStartMatch}
+          onOpenControllerModal={() => setShowControllerModal(true)}
+        />
+      )}
+
+      {showControllerModal && (
+        <ControllerConnectModal
+          roomCode={roomCode}
+          wsConnected={connected}
+          controllers={controllers}
+          onClose={() => setShowControllerModal(false)}
+        />
+      )}
+    </div>
+  );
+}
