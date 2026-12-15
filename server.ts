@@ -6,6 +6,15 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  createMultiplayerRoom,
+  getMultiplayerRoomState,
+  joinMultiplayerRoom,
+  performRoomAction,
+  sanitizeCode,
+  verifySocketMember,
+} from './server/roomService';
+import realtimeAuthHandler from './api/realtime-auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +38,22 @@ interface Room {
 }
 
 const rooms = new Map<string, Room>();
+
+interface MpSocketMember {
+  ws: WebSocket;
+  playerId: string;
+  role: 'host' | 'guest';
+}
+const mpRooms = new Map<string, Map<string, MpSocketMember>>();
+
+function broadcastMpRoom(code: string, payload: unknown, excludePlayerId?: string) {
+  const members = mpRooms.get(code);
+  if (!members) return;
+  for (const [pid, member] of members.entries()) {
+    if (excludePlayerId && pid === excludePlayerId) continue;
+    safeSend(member.ws, payload);
+  }
+}
 
 function generateRoomCode(): string {
   for (let i = 0; i < 20; i++) {
@@ -137,13 +162,92 @@ async function startServer() {
     });
   });
 
+  app.get('/api/realtime-auth', (req, res) => {
+    void realtimeAuthHandler(req, res);
+  });
+
+  app.post('/api/rooms/create', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const created = await createMultiplayerRoom(body);
+      res.status(200).json(created);
+    } catch {
+      res.status(500).json({ error: 'Gagal membuat room multiplayer.' });
+    }
+  });
+
+  app.post('/api/rooms/join', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await joinMultiplayerRoom(body);
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      broadcastMpRoom(result.room.code, {
+        type: 'mp:room-update',
+        room: result.room,
+      });
+      res.status(200).json({
+        room: result.room,
+        playerId: result.playerId,
+        memberToken: result.memberToken,
+      });
+    } catch {
+      res.status(500).json({ error: 'Gagal bergabung ke room multiplayer.' });
+    }
+  });
+
+  app.get('/api/rooms/state', async (req, res) => {
+    const rawCode = Array.isArray(req.query?.code) ? req.query.code[0] : req.query?.code;
+    const result = await getMultiplayerRoomState(rawCode);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(200).json({ room: result.room });
+  });
+
+  app.post('/api/rooms/action', async (req, res) => {
+    const authHeader = String(req.headers.authorization ?? '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await performRoomAction({
+      code: body.code,
+      playerId: body.playerId,
+      memberToken: token,
+      action: body.action,
+      payload: (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<string, unknown>,
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    broadcastMpRoom(result.room.code, {
+      type: 'mp:room-update',
+      room: result.room,
+      deleted: Boolean(result.deleted),
+      kickedPlayerId:
+        body.action === 'kick' && body.payload && typeof body.payload.targetPlayerId === 'string'
+          ? body.payload.targetPlayerId
+          : undefined,
+    });
+
+    res.status(200).json({ room: result.room, deleted: Boolean(result.deleted) });
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws) => {
-    let role: 'host' | 'controller' | null = null;
+    let role: 'host' | 'controller' | 'mp' | null = null;
     let roomCode: string | null = null;
     let controllerId: string | null = null;
+    let mpCode: string | null = null;
+    let mpPlayerId: string | null = null;
+    let mpRole: 'host' | 'guest' | null = null;
     let isAlive = true;
 
     ws.on('pong', () => {
@@ -272,10 +376,131 @@ async function startServer() {
         for (const ctrl of room.controllers.values()) {
           safeSend(ctrl.ws, { type: 'controller:haptic', event: eventName });
         }
+        return;
+      }
+
+      // --- Online 1v1 Multiplayer Socket Relay ---
+      if (type === 'mp:join') {
+        const code = sanitizeCode(msg.code);
+        const playerId = typeof msg.playerId === 'string' ? msg.playerId : '';
+        const memberToken = typeof msg.memberToken === 'string' ? msg.memberToken : '';
+
+        void verifySocketMember(code, playerId, memberToken).then((auth) => {
+          if (!auth.valid || !auth.role || !auth.room) {
+            safeSend(ws, { type: 'mp:error', message: 'Autentikasi multiplayer gagal.' });
+            return;
+          }
+
+          role = 'mp';
+          mpCode = code;
+          mpPlayerId = playerId;
+          mpRole = auth.role;
+
+          let members = mpRooms.get(code);
+          if (!members) {
+            members = new Map();
+            mpRooms.set(code, members);
+          }
+          members.set(playerId, { ws, playerId, role: auth.role });
+
+          const onlineIds = Array.from(members.keys());
+          safeSend(ws, {
+            type: 'mp:joined',
+            code,
+            playerId,
+            role: auth.role,
+            onlineIds,
+            room: auth.room,
+          });
+
+          broadcastMpRoom(
+            code,
+            {
+              type: 'mp:peer-status',
+              code,
+              playerId,
+              role: auth.role,
+              connected: true,
+              onlineIds,
+            },
+            playerId,
+          );
+        });
+        return;
+      }
+
+      if (type === 'mp:room-sync' && role === 'mp' && mpCode && mpPlayerId) {
+        if (msg.room && typeof msg.room === 'object') {
+          broadcastMpRoom(
+            mpCode,
+            {
+              type: 'mp:room-update',
+              room: msg.room,
+              deleted: Boolean(msg.deleted),
+              kickedPlayerId: typeof msg.kickedPlayerId === 'string' ? msg.kickedPlayerId : undefined,
+            },
+            mpPlayerId,
+          );
+        }
+        return;
+      }
+
+      if (type === 'mp:input' && role === 'mp' && mpCode && mpRole === 'guest') {
+        const members = mpRooms.get(mpCode);
+        if (!members) return;
+        for (const member of members.values()) {
+          if (member.role === 'host') {
+            safeSend(member.ws, {
+              type: 'mp:input',
+              packet: msg.packet,
+            });
+          }
+        }
+        return;
+      }
+
+      if (type === 'mp:snapshot' && role === 'mp' && mpCode && mpRole === 'host') {
+        const members = mpRooms.get(mpCode);
+        if (!members) return;
+        for (const member of members.values()) {
+          if (member.role === 'guest') {
+            safeSend(member.ws, {
+              type: 'mp:snapshot',
+              snapshot: msg.snapshot,
+            });
+          }
+        }
+        return;
+      }
+
+      if (type === 'mp:ping' && role === 'mp' && mpCode && mpPlayerId) {
+        safeSend(ws, { type: 'mp:pong', ts: Date.now() });
       }
     });
 
     ws.on('close', () => {
+      if (role === 'mp' && mpCode && mpPlayerId) {
+        const members = mpRooms.get(mpCode);
+        if (members) {
+          const current = members.get(mpPlayerId);
+          if (current && current.ws === ws) {
+            members.delete(mpPlayerId);
+            const onlineIds = Array.from(members.keys());
+            broadcastMpRoom(mpCode, {
+              type: 'mp:peer-status',
+              code: mpCode,
+              playerId: mpPlayerId,
+              role: mpRole,
+              connected: false,
+              onlineIds,
+            });
+            if (members.size === 0) {
+              mpRooms.delete(mpCode);
+            }
+          }
+        }
+      }
+
       if (!roomCode) return;
       const room = rooms.get(roomCode);
       if (!room) return;

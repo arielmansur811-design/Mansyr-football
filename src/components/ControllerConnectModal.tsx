@@ -63,11 +63,11 @@ export function ControllerConnectModal({
   const isConnected = connectionStatus === 'CONNECTED';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="w-full max-w-3xl bg-[#0E1422] border border-slate-800 rounded-xl shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+      <div className="w-full max-w-3xl fl-surface-glow rounded-2xl shadow-2xl overflow-hidden fl-view-enter">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-[#080E1E]">
           <div className="flex items-center gap-3">
-            <Smartphone className="w-5 h-5 text-emerald-400" />
+            <Smartphone className="w-5 h-5 text-cyan-400" />
             <h2 className="font-display text-2xl font-bold tracking-wide text-white">
               SMARTPHONE CONTROLLER CONNECTION
             </h2>

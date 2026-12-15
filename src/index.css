@@ -5,6 +5,12 @@
     --font-display: 'Barlow Condensed', system-ui, sans-serif;
     --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', monospace;
+    --bg-navy: #060a15;
+    --bg-card: #0d1528;
+    --bg-elevated: #121d36;
+    --accent-cyan: #22d3ee;
+    --accent-blue: #2563eb;
+    --accent-gold: #facc15;
   }
 
   html,
@@ -16,7 +22,7 @@
     padding: 0;
     overflow: hidden;
     font-family: var(--font-sans);
-    background-color: #080b12;
+    background-color: #060a15;
     color: #f8fafc;
     -webkit-tap-highlight-color: transparent;
   }
@@ -29,6 +35,73 @@
 .font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* Futuristic dark navy & cyan surfaces */
+.fl-surface {
+  background: linear-gradient(160deg, rgba(16, 27, 51, 0.94) 0%, rgba(10, 17, 34, 0.96) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.16);
+}
+
+.fl-surface-glow {
+  background: linear-gradient(160deg, rgba(18, 31, 58, 0.96) 0%, rgba(9, 15, 31, 0.98) 100%);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  box-shadow: 0 0 24px rgba(34, 211, 238, 0.08);
+}
+
+/* Smooth view & modal transitions (compositor-only) */
+@keyframes flViewIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes flPulseRing {
+  0%,
+  100% {
+    opacity: 0.7;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+
+.fl-view-enter {
+  animation: flViewIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.fl-glow-pulse {
+  animation: flPulseRing 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-view-enter,
+  .fl-glow-pulse {
+    animation: none !important;
+  }
+}
+
+/* Subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(6, 10, 21, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.5);
 }
 
 /* Controller touch safety */

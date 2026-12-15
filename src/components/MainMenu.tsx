@@ -1,14 +1,18 @@
 import { useState } from 'react';
 import {
   ArrowLeft,
+  Globe,
+  KeyRound,
   Play,
   Plus,
+  PlusCircle,
   Settings,
   Shield,
   Smartphone,
   Target,
   Trophy,
   Users,
+  X,
 } from 'lucide-react';
 import { STADIUMS } from '../data/stadiums';
 import { createCustomTeam } from '../data/teams';
@@ -24,6 +28,7 @@ import {
 import { TeamCrest } from './TeamCrest';
 
 type MenuTab = 'home' | 'teams' | 'settings';
+type PlayModeTab = 'offline' | 'online';
 
 interface MainMenuProps {
   teams: Team[];
@@ -33,11 +38,15 @@ interface MainMenuProps {
   roomCode: string;
   connectionStatus: ConnectionStatus;
   controllers: ConnectedControllerInfo[];
+  onlineNotice?: string | null;
+  onDismissOnlineNotice?: () => void;
   onSelectHomeTeam: (team: Team) => void;
   onSelectAwayTeam: (team: Team) => void;
   onAddTeam: (team: Team) => void;
   onUpdateSettings: (settings: MatchSettings) => void;
   onStartMatch: (mode: MatchMode) => void;
+  onOpenCreateRoom: () => void;
+  onOpenJoinRoom: () => void;
   onOpenControllerModal: () => void;
 }
 
@@ -49,14 +58,19 @@ export function MainMenu({
   roomCode,
   connectionStatus,
   controllers,
+  onlineNotice,
+  onDismissOnlineNotice,
   onSelectHomeTeam,
   onSelectAwayTeam,
   onAddTeam,
   onUpdateSettings,
   onStartMatch,
+  onOpenCreateRoom,
+  onOpenJoinRoom,
   onOpenControllerModal,
 }: MainMenuProps) {
   const [tab, setTab] = useState<MenuTab>('home');
+  const [playMode, setPlayMode] = useState<PlayModeTab>('offline');
   const [selectingSide, setSelectingSide] = useState<'home' | 'away'>('home');
   const [showCreateForm, setShowCreateForm] = useState(false);
 
@@ -121,6 +135,17 @@ export function MainMenu({
             Main Menu
           </button>
           <button
+            onClick={() => {
+              setTab('home');
+              setPlayMode('online');
+            }}
+            className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              tab === 'home' && playMode === 'online' ? 'text-emerald-400' : 'hover:text-white'
+            }`}
+          >
+            Online 1v1
+          </button>
+          <button
             onClick={() => setTab('teams')}
             className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               tab === 'teams' ? 'text-white underline underline-offset-8 decoration-emerald-400' : 'hover:text-white'
@@ -155,10 +180,25 @@ export function MainMenu({
       {/* Main Content */}
       <main className="relative z-10 flex-1 overflow-y-auto px-6 md:px-10 py-8">
         <div className="max-w-6xl mx-auto">
+          {onlineNotice && (
+            <div className="mb-6 px-4 py-3 bg-amber-500/15 border border-amber-500/40 rounded-xl flex items-center justify-between text-xs text-amber-200 font-medium">
+              <span>{onlineNotice}</span>
+              {onDismissOnlineNotice && (
+                <button
+                  onClick={onDismissOnlineNotice}
+                  className="p-1 text-amber-300 hover:text-white cursor-pointer"
+                  aria-label="Tutup notifikasi"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
           {tab === 'home' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-              {/* Left Column: 5 Official Main Menu Actions */}
-              <div className="lg:col-span-5 flex flex-col justify-between space-y-6">
+              {/* Left Column: Play Mode Switcher + Official Main Menu Actions */}
+              <div className="lg:col-span-5 flex flex-col justify-between space-y-5">
                 <div>
                   <p className="text-xs font-semibold tracking-widest text-emerald-400 mb-2">
                     NEXT-GEN 3D FOOTBALL SIMULATION
@@ -167,76 +207,186 @@ export function MainMenu({
                     MATCHDAY STARTS NOW
                   </h1>
                   <p className="mt-3 text-sm text-slate-400 leading-relaxed max-w-md">
-                    Pertandingan 11 vs 11 dengan fisika bola realistis, AI dinamis, dan dukungan penuh joystick HP PlayStation-style melalui Wi-Fi lokal.
+                    Pertandingan 11 vs 11 dengan fisika bola realistis, mode Offline vs AI maupun Online 1 VS 1 via Room Code, serta dukungan joystick HP.
                   </p>
                 </div>
 
-                <div className="space-y-2.5">
+                {/* PLAY OFFLINE / PLAY ONLINE Mode Switcher */}
+                <div className="grid grid-cols-2 gap-2 p-1.5 bg-[#0E1422] border border-slate-800 rounded-xl">
                   <button
-                    onClick={() => onStartMatch('kickoff')}
-                    className="w-full flex items-center justify-between px-5 py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold transition-colors cursor-pointer"
+                    type="button"
+                    onClick={() => setPlayMode('offline')}
+                    className={`py-2.5 px-3 rounded-lg font-display text-lg font-bold tracking-wide flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                      playMode === 'offline'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                    }`}
                   >
-                    <div className="flex items-center gap-3.5">
-                      <Play className="w-5 h-5 fill-slate-950" />
-                      <span className="font-display text-2xl tracking-wide">KICK OFF</span>
-                    </div>
-                    <span className="text-xs font-semibold">11 vs 11 Match</span>
+                    <Play className="w-4 h-4" />
+                    <span>PLAY OFFLINE</span>
                   </button>
-
                   <button
-                    onClick={() => onStartMatch('training')}
-                    className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    type="button"
+                    onClick={() => setPlayMode('online')}
+                    className={`py-2.5 px-3 rounded-lg font-display text-lg font-bold tracking-wide flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                      playMode === 'online'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                    }`}
                   >
-                    <div className="flex items-center gap-3.5">
-                      <Target className="w-5 h-5 text-sky-400" />
-                      <span className="font-display text-xl tracking-wide">TRAINING</span>
-                    </div>
-                    <span className="text-xs text-slate-400">Free Pitch & Shooting</span>
-                  </button>
-
-                  <button
-                    onClick={() => setTab('teams')}
-                    className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <Users className="w-5 h-5 text-amber-400" />
-                      <span className="font-display text-xl tracking-wide">TEAM SELECT</span>
-                    </div>
-                    <span className="text-xs text-slate-400">
-                      {homeTeam.shortName} vs {awayTeam.shortName}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={() => setTab('settings')}
-                    className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <Settings className="w-5 h-5 text-slate-300" />
-                      <span className="font-display text-xl tracking-wide">SETTINGS</span>
-                    </div>
-                    <span className="text-xs text-slate-400">
-                      {settings.durationMinutes} min · {settings.timeOfDay === 'day' ? 'Siang' : 'Malam'}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={onOpenControllerModal}
-                    className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <Smartphone className="w-5 h-5 text-emerald-400" />
-                      <span className="font-display text-xl tracking-wide">CONTROLLER CONNECTION</span>
-                    </div>
-                    <span
-                      className={`font-mono-tabular text-xs ${
-                        connectionStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {connectionStatus} · {roomCode || '------'} · {controllers.length} HP
-                    </span>
+                    <Globe className="w-4 h-4" />
+                    <span>PLAY ONLINE</span>
                   </button>
                 </div>
+
+                {playMode === 'offline' ? (
+                  <div className="space-y-2.5">
+                    <button
+                      onClick={() => onStartMatch('kickoff')}
+                      className="w-full flex items-center justify-between px-5 py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Play className="w-5 h-5 fill-slate-950" />
+                        <span className="font-display text-2xl tracking-wide">KICK OFF</span>
+                      </div>
+                      <span className="text-xs font-semibold">11 vs 11 vs AI</span>
+                    </button>
+
+                    <button
+                      onClick={() => onStartMatch('training')}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Target className="w-5 h-5 text-sky-400" />
+                        <span className="font-display text-xl tracking-wide">TRAINING</span>
+                      </div>
+                      <span className="text-xs text-slate-400">Free Pitch & Shooting</span>
+                    </button>
+
+                    {/* Quick Online Room Shortcuts always accessible */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={onOpenCreateRoom}
+                        className="flex items-center justify-between px-4 py-3 bg-[#0E1422] hover:bg-slate-800/80 border border-sky-500/40 text-white rounded-xl transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2">
+                          <PlusCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span className="font-display text-lg tracking-wide">CREATE ROOM</span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onOpenJoinRoom}
+                        className="flex items-center justify-between px-4 py-3 bg-[#0E1422] hover:bg-slate-800/80 border border-sky-500/40 text-white rounded-xl transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2">
+                          <KeyRound className="w-4 h-4 text-sky-400 shrink-0" />
+                          <span className="font-display text-lg tracking-wide">JOIN ROOM</span>
+                        </div>
+                      </button>
+                    </div>
+
+                    <button
+                      onClick={() => setTab('teams')}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Users className="w-5 h-5 text-amber-400" />
+                        <span className="font-display text-xl tracking-wide">TEAM SELECT</span>
+                      </div>
+                      <span className="text-xs text-slate-400">
+                        {homeTeam.shortName} vs {awayTeam.shortName}
+                      </span>
+                    </button>
+
+                    <button
+                      onClick={() => setTab('settings')}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Settings className="w-5 h-5 text-slate-300" />
+                        <span className="font-display text-xl tracking-wide">SETTINGS</span>
+                      </div>
+                      <span className="text-xs text-slate-400">
+                        {settings.durationMinutes} min · {settings.timeOfDay === 'day' ? 'Siang' : 'Malam'}
+                      </span>
+                    </button>
+
+                    <button
+                      onClick={onOpenControllerModal}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Smartphone className="w-5 h-5 text-emerald-400" />
+                        <span className="font-display text-xl tracking-wide">CONTROLLER CONNECTION</span>
+                      </div>
+                      <span
+                        className={`font-mono-tabular text-xs ${
+                          connectionStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {connectionStatus} · {roomCode || '------'} · {controllers.length} HP
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      onClick={onOpenCreateRoom}
+                      className="w-full flex items-center justify-between px-5 py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl font-bold transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <PlusCircle className="w-5 h-5" />
+                        <span className="font-display text-2xl tracking-wide">CREATE ROOM</span>
+                      </div>
+                      <span className="text-xs font-semibold">Host 1 VS 1 · Kode 6 Karakter</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={onOpenJoinRoom}
+                      className="w-full flex items-center justify-between px-5 py-4 bg-sky-500 hover:bg-sky-400 text-slate-950 rounded-xl font-bold transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <KeyRound className="w-5 h-5" />
+                        <span className="font-display text-2xl tracking-wide">JOIN ROOM</span>
+                      </div>
+                      <span className="text-xs font-semibold">Masukkan Kode Room</span>
+                    </button>
+
+                    <button
+                      onClick={() => setTab('teams')}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Users className="w-5 h-5 text-amber-400" />
+                        <span className="font-display text-xl tracking-wide">TEAM SELECT</span>
+                      </div>
+                      <span className="text-xs text-slate-400">
+                        Default: {homeTeam.shortName} vs {awayTeam.shortName}
+                      </span>
+                    </button>
+
+                    <button
+                      onClick={onOpenControllerModal}
+                      className="w-full flex items-center justify-between px-5 py-3.5 bg-[#0E1422] hover:bg-slate-800/80 border border-slate-800 text-white rounded-xl transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3.5">
+                        <Smartphone className="w-5 h-5 text-emerald-400" />
+                        <span className="font-display text-xl tracking-wide">CONTROLLER CONNECTION</span>
+                      </div>
+                      <span
+                        className={`font-mono-tabular text-xs ${
+                          connectionStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {connectionStatus} · {controllers.length} HP
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Right Column: Matchup Card & Controls Guide */}

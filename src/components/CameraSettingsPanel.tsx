@@ -27,12 +27,12 @@ export function CameraSettingsPanel({ camera, onChange, onClose }: CameraSetting
   return (
     <aside
       aria-label="Camera Settings"
-      className="absolute top-16 right-4 z-30 w-80 max-h-[calc(100vh-6rem)] overflow-y-auto bg-[#080B12]/95 border border-slate-700/90 rounded-xl shadow-2xl text-slate-100"
+      className="absolute top-16 right-4 z-30 w-80 max-h-[calc(100vh-6rem)] overflow-y-auto fl-surface-glow rounded-2xl shadow-2xl text-slate-100"
     >
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-[#0E1422]">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-[#080E1E]">
         <div className="flex items-center gap-2">
-          <Video className="w-4 h-4 text-emerald-400" />
+          <Video className="w-4 h-4 text-cyan-400" />
           <h2 className="font-display text-lg font-bold tracking-wide text-white">
             CAMERA SETTINGS
           </h2>

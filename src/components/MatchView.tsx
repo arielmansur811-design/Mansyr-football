@@ -10,14 +10,32 @@ import {
   MatchSettings,
   Team,
 } from '../types/game';
+import {
+  OnlineInputPacket,
+  OnlineMatchSnapshot,
+  OnlineRole,
+} from '../types/multiplayer';
 import { CameraSettingsPanel, getCameraModeLabel } from './CameraSettingsPanel';
 import { TeamCrest } from './TeamCrest';
+
+export interface OnlineMatchProps {
+  roomCode: string;
+  role: OnlineRole;
+  connectionStatus: 'CONNECTED' | 'CONNECTING' | 'DISCONNECTED';
+  opponentConnected: boolean;
+  registerGuestInputListener: (cb: ((pkt: OnlineInputPacket) => void) | null) => void;
+  registerHostSnapshotListener: (cb: ((snap: OnlineMatchSnapshot) => void) | null) => void;
+  onSendGuestInput: (pkt: OnlineInputPacket) => void;
+  onSendHostSnapshot: (snap: OnlineMatchSnapshot) => void;
+  onReturnToLobby: () => void;
+}
 
 interface MatchViewProps {
   homeTeam: Team;
   awayTeam: Team;
   settings: MatchSettings;
   mode: MatchMode;
+  online?: OnlineMatchProps;
   controllers: ConnectedControllerInfo[];
   registerRemoteInputListener: (cb: ((input: ControllerInputState) => void) | null) => void;
   onSyncControllerState: (state: Record<string, unknown>) => void;
@@ -39,6 +57,7 @@ export function MatchView({
   awayTeam,
   settings,
   mode,
+  online,
   controllers,
   registerRemoteInputListener,
   onSyncControllerState,
@@ -58,30 +77,60 @@ export function MatchView({
   syncRef.current = onSyncControllerState;
   const hapticRef = useRef(onHapticEvent);
   hapticRef.current = onHapticEvent;
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+
+  const onlineRole = online?.role;
+  const onlineRoomCode = online?.roomCode;
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const engine = new MatchEngine(container, homeTeam, awayTeam, settings, mode, {
-      onHudUpdate: (nextHud) => {
-        setHud(nextHud);
-        syncRef.current({
-          homeName: homeTeam.shortName,
-          awayName: awayTeam.shortName,
-          homeScore: nextHud.homeScore,
-          awayScore: nextHud.awayScore,
-          clock: formatClock(nextHud.matchClockSeconds),
-          phase: nextHud.phase,
-          activePlayer: `${nextHud.activePlayerNumber} ${nextHud.activePlayerName}`,
-        });
+    const engine = new MatchEngine(
+      container,
+      homeTeam,
+      awayTeam,
+      settings,
+      mode,
+      {
+        onHudUpdate: (nextHud) => {
+          setHud(nextHud);
+          syncRef.current({
+            homeName: homeTeam.shortName,
+            awayName: awayTeam.shortName,
+            homeScore: nextHud.homeScore,
+            awayScore: nextHud.awayScore,
+            clock: formatClock(nextHud.matchClockSeconds),
+            phase: nextHud.phase,
+            activePlayer: `${nextHud.activePlayerNumber} ${nextHud.activePlayerName}`,
+          });
+        },
+        onHapticEvent: (evt) => hapticRef.current(evt),
       },
-      onHapticEvent: (evt) => hapticRef.current(evt),
-    });
+      onlineRole
+        ? {
+            role: onlineRole,
+            onSendGuestInput: (pkt) => onlineRef.current?.onSendGuestInput(pkt),
+            onSendHostSnapshot: (snap) => onlineRef.current?.onSendHostSnapshot(snap),
+          }
+        : undefined,
+    );
 
     engineRef.current = engine;
+
+    if (onlineRole === 'host') {
+      onlineRef.current?.registerGuestInputListener((pkt) => {
+        engine.applyGuestOnlineInput(pkt);
+      });
+    } else if (onlineRole === 'guest') {
+      onlineRef.current?.registerHostSnapshotListener((snap) => {
+        engine.applyOnlineSnapshot(snap);
+      });
+    }
+
     registerRemoteInputListener((input) => {
-      if (input.buttons.pause) {
+      if (input.buttons.pause && !onlineRole) {
         setPaused((prev) => {
           const next = !prev;
           engine.setPaused(next);
@@ -97,7 +146,9 @@ export function MatchView({
           if (open) return false;
           setPaused((prev) => {
             const next = !prev;
-            engine.setPaused(next);
+            if (!onlineRole || onlineRole === 'host') {
+              engine.setPaused(next);
+            }
             return next;
           });
           return false;
@@ -109,10 +160,12 @@ export function MatchView({
     return () => {
       window.removeEventListener('keydown', onEsc);
       registerRemoteInputListener(null);
+      if (onlineRole === 'host') onlineRef.current?.registerGuestInputListener(null);
+      if (onlineRole === 'guest') onlineRef.current?.registerHostSnapshotListener(null);
       engine.dispose();
       engineRef.current = null;
     };
-  }, [homeTeam, awayTeam, mode, matchKey]);
+  }, [homeTeam, awayTeam, mode, matchKey, onlineRole, onlineRoomCode]);
 
   useEffect(() => {
     engineRef.current?.updateSettings(settings);
@@ -121,7 +174,9 @@ export function MatchView({
   const togglePause = () => {
     setPaused((prev) => {
       const next = !prev;
-      engineRef.current?.setPaused(next);
+      if (!onlineRole || onlineRole === 'host') {
+        engineRef.current?.setPaused(next);
+      }
       return next;
     });
   };
@@ -177,6 +232,21 @@ export function MatchView({
 
       {/* Top-Right Compact Utility Controls */}
       <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
+        {online && (
+          <div
+            className={`px-3 py-2 bg-[#080B12]/90 border rounded-lg text-xs font-mono-tabular font-bold flex items-center gap-2 ${
+              online.connectionStatus === 'CONNECTED' && online.opponentConnected
+                ? 'border-emerald-500/50 text-emerald-400'
+                : 'border-amber-500/60 text-amber-300'
+            }`}
+          >
+            <span>{online.roomCode}</span>
+            <span className="text-slate-500">·</span>
+            <span className={online.role === 'host' ? 'text-sky-400' : 'text-rose-400'}>
+              {online.role === 'host' ? 'HOME' : 'AWAY'}
+            </span>
+          </div>
+        )}
         <button
           onClick={onOpenControllerModal}
           className="px-3 py-2 bg-[#080B12]/90 hover:bg-slate-800 border border-slate-700/80 rounded-lg text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
@@ -209,9 +279,26 @@ export function MatchView({
           className="px-3 py-2 bg-[#080B12]/90 hover:bg-slate-800 border border-slate-700/80 rounded-lg text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
         >
           <Pause className="w-4 h-4" />
-          <span>Pause</span>
+          <span>{online ? 'Menu' : 'Pause'}</span>
         </button>
       </div>
+
+      {/* Opponent Disconnected / Reconnecting Banner */}
+      {online && (!online.opponentConnected || online.connectionStatus !== 'CONNECTED') && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 bg-[#080B12]/95 border border-amber-500/60 px-4 py-2 rounded-lg text-xs text-amber-300 font-semibold flex items-center gap-3 shadow-xl">
+          <span>
+            {online.connectionStatus !== 'CONNECTED'
+              ? 'Koneksi terputus — mencoba menyambungkan ulang...'
+              : 'Lawan terputus — menunggu koneksi ulang...'}
+          </span>
+          <button
+            onClick={onExitMatch}
+            className="px-2.5 py-1 bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 rounded text-rose-200 cursor-pointer"
+          >
+            Keluar
+          </button>
+        </div>
+      )}
 
       {/* PES 2021-Style Non-Blocking Camera Settings Menu */}
       {showCameraSettings && (
@@ -314,7 +401,9 @@ export function MatchView({
       {paused && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4">
           <div className="w-full max-w-md bg-[#0E1422] border border-slate-800 rounded-xl p-6 space-y-4">
-            <h2 className="font-display text-3xl font-bold text-white text-center">MATCH PAUSED</h2>
+            <h2 className="font-display text-3xl font-bold text-white text-center">
+              {online ? 'ONLINE MATCH MENU' : 'MATCH PAUSED'}
+            </h2>
             <div className="space-y-2.5">
               <button
                 onClick={togglePause}
@@ -330,19 +419,30 @@ export function MatchView({
                 <Smartphone className="w-4 h-4 text-emerald-400" />
                 Smartphone Controller ({controllers.length})
               </button>
-              <button
-                onClick={handleRestart}
-                className="w-full py-3 bg-[#080B12] hover:bg-slate-800 border border-slate-800 text-white font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-                Restart Match
-              </button>
+              {!online && (
+                <button
+                  onClick={handleRestart}
+                  className="w-full py-3 bg-[#080B12] hover:bg-slate-800 border border-slate-800 text-white font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  Restart Match
+                </button>
+              )}
+              {online?.role === 'host' && (
+                <button
+                  onClick={online.onReturnToLobby}
+                  className="w-full py-3 bg-[#080B12] hover:bg-slate-800 border border-emerald-500/40 text-emerald-300 font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  Return to Online Lobby
+                </button>
+              )}
               <button
                 onClick={onExitMatch}
                 className="w-full py-3 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
-                Return to Main Menu
+                {online ? 'Leave Online Room' : 'Return to Main Menu'}
               </button>
             </div>
           </div>
@@ -395,12 +495,35 @@ export function MatchView({
 
             <div className="flex gap-3 pt-2">
               {hud.phase === 'halftime' ? (
-                <button
-                  onClick={() => engineRef.current?.resumeSecondHalf()}
-                  className="flex-1 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg cursor-pointer"
-                >
-                  Start 2nd Half
-                </button>
+                online?.role === 'guest' ? (
+                  <div className="flex-1 py-3 bg-[#080B12] border border-slate-800 text-center text-sm font-semibold text-slate-300 rounded-lg">
+                    Menunggu Host memulai Babak ke-2...
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => engineRef.current?.resumeSecondHalf()}
+                    className="flex-1 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg cursor-pointer"
+                  >
+                    Start 2nd Half
+                  </button>
+                )
+              ) : online ? (
+                <>
+                  {online.role === 'host' && (
+                    <button
+                      onClick={online.onReturnToLobby}
+                      className="flex-1 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg cursor-pointer"
+                    >
+                      Return to Online Lobby
+                    </button>
+                  )}
+                  <button
+                    onClick={onExitMatch}
+                    className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 text-white font-semibold rounded-lg cursor-pointer"
+                  >
+                    Leave Online Room
+                  </button>
+                </>
               ) : (
                 <>
                   <button
