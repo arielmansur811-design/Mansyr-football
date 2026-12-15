@@ -26,7 +26,7 @@ interface ControllerClient {
   id: string;
   ws: WebSocket;
   deviceName: string;
-  slot: number;
+  slot: 1 | 2;
 }
 
 interface Room {
@@ -92,11 +92,14 @@ function safeSend(ws: WebSocket | null | undefined, payload: unknown) {
 }
 
 function broadcastRoomStatus(room: Room) {
-  const controllersList = Array.from(room.controllers.values()).map((c) => ({
-    id: c.id,
-    deviceName: c.deviceName,
-    slot: c.slot,
-  }));
+  const controllersList = Array.from(room.controllers.values())
+    .filter((c) => c.ws.readyState === WebSocket.OPEN)
+    .sort((a, b) => a.slot - b.slot)
+    .map((c) => ({
+      id: c.id,
+      deviceName: c.deviceName,
+      slot: c.slot,
+    }));
 
   safeSend(room.hostWs, {
     type: 'room:status',
@@ -292,25 +295,78 @@ async function startServer() {
       if (type === 'controller:join') {
         const rawCode = typeof msg.code === 'string' ? msg.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
         if (!rawCode) {
-          safeSend(ws, { type: 'error', message: 'Kode koneksi tidak valid.' });
+          safeSend(ws, { type: 'error', code: 'INVALID_CODE', message: 'Kode koneksi tidak valid.' });
           return;
         }
 
         const room = rooms.get(rawCode);
         if (!room || !room.hostWs || room.hostWs.readyState !== WebSocket.OPEN) {
-          safeSend(ws, { type: 'error', message: `Room ${rawCode} tidak ditemukan atau host belum aktif.` });
+          safeSend(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: `Room ${rawCode} tidak ditemukan atau host belum aktif.` });
           return;
         }
 
+        // Purge stale/closed sockets before slot allocation
+        for (const [existingId, entry] of room.controllers.entries()) {
+          if (entry.ws.readyState !== WebSocket.OPEN) {
+            room.controllers.delete(existingId);
+          }
+        }
+
+        const requestedId = typeof msg.controllerId === 'string'
+          ? msg.controllerId.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)
+          : '';
+        const id = requestedId || crypto.randomUUID();
         const rawName = typeof msg.deviceName === 'string' ? msg.deviceName.trim().slice(0, 28) : 'Smartphone';
-        const id = crypto.randomUUID();
-        const slot = room.controllers.size + 1;
+        const reqSlotNum = Number(msg.requestedSlot);
+        const requestedSlot: 1 | 2 | null = reqSlotNum === 1 ? 1 : reqSlotNum === 2 ? 2 : null;
+
+        const findHolderOfSlot = (s: 1 | 2) => {
+          for (const entry of room.controllers.values()) {
+            if (entry.slot === s && entry.ws.readyState === WebSocket.OPEN) {
+              return entry;
+            }
+          }
+          return null;
+        };
+
+        let assignedSlot: 1 | 2 | null = null;
+        if (requestedSlot) {
+          const holder = findHolderOfSlot(requestedSlot);
+          if (holder && holder.id !== id) {
+            safeSend(ws, {
+              type: 'error',
+              code: 'SLOT_OCCUPIED',
+              slot: requestedSlot,
+              message: `Slot Player ${requestedSlot} sedang dipakai oleh ${holder.deviceName}.`,
+            });
+            return;
+          }
+          assignedSlot = requestedSlot;
+        } else {
+          const existingSelf = room.controllers.get(id);
+          if (existingSelf && (existingSelf.slot === 1 || existingSelf.slot === 2)) {
+            assignedSlot = existingSelf.slot;
+          } else if (!findHolderOfSlot(1)) {
+            assignedSlot = 1;
+          } else if (!findHolderOfSlot(2)) {
+            assignedSlot = 2;
+          }
+        }
+
+        if (!assignedSlot) {
+          safeSend(ws, {
+            type: 'error',
+            code: 'ROOM_FULL',
+            message: 'Maksimal 2 controller (Player 1 & Player 2) sudah terhubung ke room ini.',
+          });
+          return;
+        }
 
         room.controllers.set(id, {
           id,
           ws,
           deviceName: rawName || 'Smartphone',
-          slot,
+          slot: assignedSlot,
         });
 
         role = 'controller';
@@ -321,16 +377,54 @@ async function startServer() {
           type: 'controller:joined',
           code: rawCode,
           controllerId: id,
-          slot,
+          slot: assignedSlot,
           matchState: room.lastMatchState,
         });
         broadcastRoomStatus(room);
         return;
       }
 
+      if (type === 'controller:leave' && role === 'controller' && roomCode && controllerId) {
+        const room = rooms.get(roomCode);
+        if (room && room.controllers.delete(controllerId)) {
+          broadcastRoomStatus(room);
+        }
+        controllerId = null;
+        role = null;
+        return;
+      }
+
+      if (type === 'host:disconnect-controller' && role === 'host' && roomCode) {
+        const room = rooms.get(roomCode);
+        if (!room) return;
+        const targetId = typeof msg.controllerId === 'string' ? msg.controllerId : '';
+        const targetSlot = Number(msg.slot) === 1 ? 1 : Number(msg.slot) === 2 ? 2 : null;
+
+        let changed = false;
+        for (const [id, ctrl] of Array.from(room.controllers.entries())) {
+          const matchAll = !targetId && !targetSlot;
+          const matchThis = (targetId && id === targetId) || (targetSlot && ctrl.slot === targetSlot);
+          if (matchAll || matchThis) {
+            safeSend(ctrl.ws, {
+              type: 'controller:kicked',
+              slot: ctrl.slot,
+              message: 'Koneksi controller diputus oleh Host Laptop.',
+            });
+            room.controllers.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) {
+          broadcastRoomStatus(room);
+        }
+        return;
+      }
+
       if (type === 'input:state' && role === 'controller' && roomCode && controllerId) {
         const room = rooms.get(roomCode);
         if (!room || !room.hostWs) return;
+        const ctrl = room.controllers.get(controllerId);
+        if (!ctrl) return;
 
         const rawAnalog = (msg.analog && typeof msg.analog === 'object') ? (msg.analog as Record<string, unknown>) : {};
         const ax = Number(rawAnalog.x);
@@ -342,6 +436,7 @@ async function startServer() {
         safeSend(room.hostWs, {
           type: 'input:state',
           controllerId,
+          slot: ctrl.slot,
           analog: { x: clamp(ax), y: clamp(ay) },
           buttons: {
             pass: Boolean(rawButtons.pass),

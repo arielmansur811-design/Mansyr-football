@@ -5,6 +5,7 @@ import {
   CameraSettings,
   ConnectedControllerInfo,
   ControllerInputState,
+  ControllerSlot,
   MatchHudState,
   MatchMode,
   MatchSettings,
@@ -37,7 +38,9 @@ interface MatchViewProps {
   mode: MatchMode;
   online?: OnlineMatchProps;
   controllers: ConnectedControllerInfo[];
-  registerRemoteInputListener: (cb: ((input: ControllerInputState) => void) | null) => void;
+  registerRemoteInputListener: (
+    cb: ((input: ControllerInputState, slot: ControllerSlot) => void) | null,
+  ) => void;
   onSyncControllerState: (state: Record<string, unknown>) => void;
   onHapticEvent: (event: string) => void;
   onUpdateSettings: (settings: MatchSettings) => void;
@@ -79,6 +82,8 @@ export function MatchView({
   hapticRef.current = onHapticEvent;
   const onlineRef = useRef(online);
   onlineRef.current = online;
+  const controllersRef = useRef(controllers);
+  controllersRef.current = controllers;
 
   const onlineRole = online?.role;
   const onlineRoomCode = online?.roomCode;
@@ -104,6 +109,9 @@ export function MatchView({
             clock: formatClock(nextHud.matchClockSeconds),
             phase: nextHud.phase,
             activePlayer: `${nextHud.activePlayerNumber} ${nextHud.activePlayerName}`,
+            p2ActivePlayer: nextHud.awayActivePlayerName
+              ? `${nextHud.awayActivePlayerNumber} ${nextHud.awayActivePlayerName}`
+              : undefined,
           });
         },
         onHapticEvent: (evt) => hapticRef.current(evt),
@@ -118,6 +126,7 @@ export function MatchView({
     );
 
     engineRef.current = engine;
+    engine.setRemoteAwayActive(controllersRef.current.some((c) => c.slot === 2));
 
     if (onlineRole === 'host') {
       onlineRef.current?.registerGuestInputListener((pkt) => {
@@ -129,15 +138,18 @@ export function MatchView({
       });
     }
 
-    registerRemoteInputListener((input) => {
-      if (input.buttons.pause && !onlineRole) {
+    const prevPauseBySlot: Record<ControllerSlot, boolean> = { 1: false, 2: false };
+    registerRemoteInputListener((input, slot) => {
+      const pauseDown = Boolean(input.buttons.pause);
+      if (pauseDown && !prevPauseBySlot[slot] && !onlineRole) {
         setPaused((prev) => {
           const next = !prev;
           engine.setPaused(next);
           return next;
         });
       }
-      engine.applyRemoteInput(input);
+      prevPauseBySlot[slot] = pauseDown;
+      engine.applyRemoteInput(input, slot);
     });
 
     const onEsc = (e: KeyboardEvent) => {
@@ -170,6 +182,11 @@ export function MatchView({
   useEffect(() => {
     engineRef.current?.updateSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    const hasSlot2 = controllers.some((c) => c.slot === 2);
+    engineRef.current?.setRemoteAwayActive(hasSlot2);
+  }, [controllers]);
 
   const togglePause = () => {
     setPaused((prev) => {

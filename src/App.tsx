@@ -29,7 +29,13 @@ import { useMultiplayerRoom } from './hooks/useMultiplayerRoom';
 import { loadCameraSettings, saveCameraSettings } from './services/cameraStorage';
 import { buildRoomInviteUrl } from './services/multiplayerClient';
 import { TransportMode } from './services/networkConfig';
-import { ControllerInputState, MatchMode, MatchSettings, Team } from './types/game';
+import {
+  ControllerInputState,
+  ControllerSlot,
+  MatchMode,
+  MatchSettings,
+  Team,
+} from './types/game';
 
 export default function App() {
   const controllerRoute = useMemo(() => {
@@ -40,12 +46,16 @@ export default function App() {
     const rawMode = params.get('mode');
     const mode: TransportMode | undefined =
       rawMode === 'cloud-wss' || rawMode === 'ws' ? rawMode : undefined;
+    const rawSlot = params.get('slot');
+    const slot: ControllerSlot | undefined =
+      rawSlot === '1' ? 1 : rawSlot === '2' ? 2 : undefined;
 
     return {
       isController: path.startsWith('/controller'),
       code,
       session,
       mode,
+      slot,
     };
   }, []);
 
@@ -55,6 +65,7 @@ export default function App() {
         initialCode={controllerRoute.code}
         initialSession={controllerRoute.session}
         initialMode={controllerRoute.mode}
+        initialSlot={controllerRoute.slot}
       />
     );
   }
@@ -108,11 +119,16 @@ function DesktopGameApp() {
   const [matchMode, setMatchMode] = useState<MatchMode>('kickoff');
   const [showControllerModal, setShowControllerModal] = useState(false);
 
-  const remoteListenerRef = useRef<((input: ControllerInputState) => void) | null>(null);
+  const remoteListenerRef = useRef<
+    ((input: ControllerInputState, slot: ControllerSlot) => void) | null
+  >(null);
 
-  const handleRemoteInput = useCallback((input: ControllerInputState) => {
-    remoteListenerRef.current?.(input);
-  }, []);
+  const handleRemoteInput = useCallback(
+    (input: ControllerInputState, slot: ControllerSlot) => {
+      remoteListenerRef.current?.(input, slot);
+    },
+    [],
+  );
 
   const {
     roomCode,
@@ -123,12 +139,13 @@ function DesktopGameApp() {
     netInfo,
     sendMatchState,
     sendHaptic,
+    disconnectController,
   } = useHostSocket(handleRemoteInput);
 
   const mp = useMultiplayerRoom();
 
   const registerRemoteInputListener = useCallback(
-    (cb: ((input: ControllerInputState) => void) | null) => {
+    (cb: ((input: ControllerInputState, slot: ControllerSlot) => void) | null) => {
       remoteListenerRef.current = cb;
     },
     [],
@@ -297,6 +314,8 @@ function DesktopGameApp() {
             connectionStatus={connectionStatus}
             netInfo={netInfo}
             controllers={controllers}
+            inMatch
+            onDisconnectController={disconnectController}
             onClose={() => setShowControllerModal(false)}
           />
         )}
@@ -329,6 +348,8 @@ function DesktopGameApp() {
             connectionStatus={connectionStatus}
             netInfo={netInfo}
             controllers={controllers}
+            inMatch
+            onDisconnectController={disconnectController}
             onClose={() => setShowControllerModal(false)}
           />
         )}
@@ -551,6 +572,9 @@ function DesktopGameApp() {
           connectionStatus={connectionStatus}
           netInfo={netInfo}
           controllers={controllers}
+          inMatch={false}
+          onStartMatch={() => handleStartMatch('kickoff')}
+          onDisconnectController={disconnectController}
           onClose={() => setShowControllerModal(false)}
         />
       )}

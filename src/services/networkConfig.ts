@@ -87,12 +87,14 @@ export function buildControllerUrl(params: {
   roomCode: string;
   sessionId: string;
   transportMode?: TransportMode;
+  slot?: 1 | 2;
 }): string {
   const cleanBase = params.baseOrigin.replace(/\/+$/, '');
   const search = new URLSearchParams();
   if (params.roomCode) search.set('code', params.roomCode);
   if (params.sessionId) search.set('session', params.sessionId);
   if (params.transportMode) search.set('mode', params.transportMode);
+  if (params.slot === 1 || params.slot === 2) search.set('slot', String(params.slot));
   return `${cleanBase}/controller?${search.toString()}`;
 }
 

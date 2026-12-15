@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize2, Pause, RotateCw, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import {
+  LogOut,
+  Maximize2,
+  Pause,
+  RotateCw,
+  Smartphone,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import { MqttWssClient } from '../services/mqttWssClient';
 import {
   getSameOriginWsUrl,
@@ -7,12 +15,13 @@ import {
   NetworkInfoResponse,
   TransportMode,
 } from '../services/networkConfig';
-import { ControllerInputState } from '../types/game';
+import { ControllerInputState, ControllerSlot } from '../types/game';
 
 interface MobileControllerProps {
   initialCode: string;
   initialSession?: string;
   initialMode?: TransportMode;
+  initialSlot?: ControllerSlot;
 }
 
 interface RemoteMatchBanner {
@@ -22,14 +31,34 @@ interface RemoteMatchBanner {
   awayScore?: number;
   clock?: string;
   activePlayer?: string;
+  p2ActivePlayer?: string;
+}
+
+function getOrCreateControllerId(): string {
+  try {
+    const existing = sessionStorage.getItem('fl26_ctrl_id');
+    if (existing && /^[A-Za-z0-9_-]{6,48}$/.test(existing)) {
+      return existing;
+    }
+    const fresh =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
+        : `ctrl_${Math.random().toString(36).slice(2, 12)}`;
+    sessionStorage.setItem('fl26_ctrl_id', fresh);
+    return fresh;
+  } catch {
+    return `ctrl_${Math.random().toString(36).slice(2, 12)}`;
+  }
 }
 
 export function MobileController({
   initialCode,
   initialSession = '',
   initialMode,
+  initialSlot,
 }: MobileControllerProps) {
   const [roomInput, setRoomInput] = useState(initialCode);
+  const [selectedSlot, setSelectedSlot] = useState<ControllerSlot>(initialSlot ?? 1);
   const [deviceName, setDeviceName] = useState(() => {
     if (typeof navigator === 'undefined') return 'Smartphone';
     return /iPhone|iPad/i.test(navigator.userAgent)
@@ -39,7 +68,7 @@ export function MobileController({
         : 'Mobile Controller';
   });
   const [joinedCode, setJoinedCode] = useState<string | null>(null);
-  const [slot, setSlot] = useState<number>(1);
+  const [slot, setSlot] = useState<ControllerSlot>(initialSlot ?? 1);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [connStatus, setConnStatus] = useState<'CONNECTED' | 'CONNECTING' | 'DISCONNECTED'>(
     initialCode ? 'CONNECTING' : 'DISCONNECTED',
@@ -58,11 +87,12 @@ export function MobileController({
     pause: false,
   });
 
-  const controllerIdRef = useRef<string>(
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID().slice(0, 12)
-      : `ctrl_${Math.random().toString(36).slice(2, 10)}`,
-  );
+  const controllerIdRef = useRef<string>(getOrCreateControllerId());
+  const requestedSlotRef = useRef<ControllerSlot>(initialSlot ?? 1);
+  requestedSlotRef.current = selectedSlot;
+  const deviceNameRef = useRef<string>(deviceName);
+  deviceNameRef.current = deviceName;
+
   const wsRef = useRef<WebSocket | null>(null);
   const mqttRef = useRef<MqttWssClient | null>(null);
   const activeModeRef = useRef<TransportMode>(
@@ -71,6 +101,7 @@ export function MobileController({
   const activeRoomRef = useRef<string>(initialCode);
   const reconnectTimerRef = useRef<number | null>(null);
   const heartbeatTimerRef = useRef<number | null>(null);
+  const manualStopRef = useRef(false);
   const unmountedRef = useRef(false);
 
   const inputRef = useRef<ControllerInputState>({
@@ -99,6 +130,35 @@ export function MobileController({
     return () => window.removeEventListener('resize', checkOrientation);
   }, []);
 
+  const clearTimers = () => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (heartbeatTimerRef.current) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+  };
+
+  const resetInputs = () => {
+    stickPointerId.current = null;
+    setStickOffset({ x: 0, y: 0 });
+    inputRef.current = {
+      analog: { x: 0, y: 0 },
+      buttons: {
+        pass: false,
+        shoot: false,
+        tackle: false,
+        through: false,
+        sprint: false,
+        switchPlayer: false,
+        pause: false,
+      },
+    };
+    setPressed({ ...inputRef.current.buttons });
+  };
+
   const sendInputNow = useCallback(() => {
     const payload = {
       type: 'input:state',
@@ -120,20 +180,36 @@ export function MobileController({
     }
   }, []);
 
-  const clearTimers = () => {
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
+  const stopConnectionCleanly = useCallback((errorMsg?: string) => {
+    manualStopRef.current = true;
+    clearTimers();
+    wsRef.current?.close();
+    wsRef.current = null;
+    mqttRef.current?.close();
+    mqttRef.current = null;
+    resetInputs();
+    setJoinedCode(null);
+    setConnStatus('DISCONNECTED');
+    if (errorMsg) {
+      setStatusError(errorMsg);
     }
-    if (heartbeatTimerRef.current) {
-      clearInterval(heartbeatTimerRef.current);
-      heartbeatTimerRef.current = null;
+  }, []);
+
+  const handleDisconnectClick = useCallback(() => {
+    if (activeModeRef.current === 'cloud-wss' && activeRoomRef.current) {
+      mqttRef.current?.publish(`fl26/v1/${activeRoomRef.current}/to-host`, {
+        type: 'controller:leave',
+        controllerId: controllerIdRef.current,
+      });
+    } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'controller:leave' }));
     }
-  };
+    stopConnectionCleanly();
+  }, [stopConnectionCleanly]);
 
   const connectViaCloudWss = useCallback(
     (cleanCode: string) => {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || manualStopRef.current) return;
       clearTimers();
       wsRef.current?.close();
       mqttRef.current?.close();
@@ -145,56 +221,70 @@ export function MobileController({
       const client = new MqttWssClient({
         clientId: `fl26-ctrl-${controllerIdRef.current}`.slice(0, 23),
         onConnect: () => {
-          if (unmountedRef.current) return;
+          if (unmountedRef.current || manualStopRef.current) return;
           client.subscribe(`fl26/v1/${cleanCode}/to-ctrl`);
 
           const joinTopic = initialSession
             ? `fl26/v1/${cleanCode}/${initialSession}/to-host`
             : `fl26/v1/${cleanCode}/to-host`;
 
-          const sendJoin = () => {
-            client.publish(joinTopic, {
-              type: 'controller:join',
-              code: cleanCode,
-              sessionId: initialSession,
-              controllerId: controllerIdRef.current,
-              deviceName,
-            });
-          };
+          client.publish(joinTopic, {
+            type: 'controller:join',
+            code: cleanCode,
+            sessionId: initialSession,
+            controllerId: controllerIdRef.current,
+            deviceName: deviceNameRef.current,
+            requestedSlot: requestedSlotRef.current,
+          });
 
-          sendJoin();
-          // Keep retrying join briefly until host acknowledges, then send heartbeats
           heartbeatTimerRef.current = window.setInterval(() => {
-            if (unmountedRef.current) return;
+            if (unmountedRef.current || manualStopRef.current) return;
             client.publish(`fl26/v1/${cleanCode}/to-host`, {
               type: 'controller:heartbeat',
               controllerId: controllerIdRef.current,
-              deviceName,
+              deviceName: deviceNameRef.current,
             });
           }, 3000);
         },
         onMessage: (_topic, payload) => {
-          if (unmountedRef.current) return;
+          if (unmountedRef.current || manualStopRef.current) return;
           try {
             const msg = JSON.parse(payload);
             if (
               msg.type === 'controller:joined' &&
               msg.controllerId === controllerIdRef.current
             ) {
+              const assigned: ControllerSlot = msg.slot === 2 ? 2 : 1;
               setJoinedCode(msg.code || cleanCode);
-              setSlot(msg.slot ?? 1);
+              setSlot(assigned);
+              setSelectedSlot(assigned);
               setConnStatus('CONNECTED');
               setStatusError(null);
               if (msg.matchState) setMatchBanner(msg.matchState);
+            } else if (
+              msg.type === 'controller:rejected' &&
+              msg.targetControllerId === controllerIdRef.current
+            ) {
+              stopConnectionCleanly(
+                msg.message || 'Slot controller penuh atau sedang digunakan perangkat lain.',
+              );
+            } else if (
+              msg.type === 'controller:kicked' &&
+              msg.targetControllerId === controllerIdRef.current
+            ) {
+              stopConnectionCleanly(
+                msg.message || 'Koneksi controller diputus oleh Host Laptop.',
+              );
             } else if (msg.type === 'host:heartbeat' && msg.code === cleanCode) {
               setJoinedCode((prev) => {
-                if (!prev) {
-                  // Host just came online -> re-send join immediately
+                if (!prev && !manualStopRef.current) {
                   client.publish(`fl26/v1/${cleanCode}/to-host`, {
                     type: 'controller:join',
                     code: cleanCode,
+                    sessionId: initialSession,
                     controllerId: controllerIdRef.current,
-                    deviceName,
+                    deviceName: deviceNameRef.current,
+                    requestedSlot: requestedSlotRef.current,
                   });
                 }
                 return prev;
@@ -214,7 +304,7 @@ export function MobileController({
           }
         },
         onDisconnect: () => {
-          if (unmountedRef.current) return;
+          if (unmountedRef.current || manualStopRef.current) return;
           setConnStatus('DISCONNECTED');
           reconnectTimerRef.current = window.setTimeout(() => {
             connectViaCloudWss(cleanCode);
@@ -225,12 +315,12 @@ export function MobileController({
       mqttRef.current = client;
       client.connect();
     },
-    [deviceName, initialSession],
+    [initialSession, stopConnectionCleanly],
   );
 
   const connectViaDirectWs = useCallback(
     (cleanCode: string) => {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || manualStopRef.current) return;
       clearTimers();
       wsRef.current?.close();
       mqttRef.current?.close();
@@ -244,7 +334,7 @@ export function MobileController({
 
       let opened = false;
       const openTimeout = window.setTimeout(() => {
-        if (!opened && !unmountedRef.current) {
+        if (!opened && !unmountedRef.current && !manualStopRef.current) {
           ws.close();
           connectViaCloudWss(cleanCode);
         }
@@ -253,22 +343,27 @@ export function MobileController({
       ws.onopen = () => {
         opened = true;
         clearTimeout(openTimeout);
-        if (unmountedRef.current) return;
+        if (unmountedRef.current || manualStopRef.current) return;
         ws.send(
           JSON.stringify({
             type: 'controller:join',
             code: cleanCode,
-            deviceName,
+            controllerId: controllerIdRef.current,
+            deviceName: deviceNameRef.current,
+            requestedSlot: requestedSlotRef.current,
           }),
         );
       };
 
       ws.onmessage = (event) => {
+        if (unmountedRef.current || manualStopRef.current) return;
         try {
           const msg = JSON.parse(String(event.data));
           if (msg.type === 'controller:joined') {
+            const assigned: ControllerSlot = msg.slot === 2 ? 2 : 1;
             setJoinedCode(msg.code);
-            setSlot(msg.slot ?? 1);
+            setSlot(assigned);
+            setSelectedSlot(assigned);
             setConnStatus('CONNECTED');
             setStatusError(null);
             if (msg.matchState) setMatchBanner(msg.matchState);
@@ -279,8 +374,21 @@ export function MobileController({
               setConnStatus('CONNECTED');
             }
           } else if (msg.type === 'error') {
-            setStatusError(msg.message || 'Gagal terhubung ke room.');
-            setConnStatus('DISCONNECTED');
+            if (
+              msg.code === 'SLOT_OCCUPIED' ||
+              msg.code === 'ROOM_FULL' ||
+              msg.code === 'ROOM_NOT_FOUND' ||
+              msg.code === 'INVALID_CODE'
+            ) {
+              stopConnectionCleanly(msg.message || 'Gagal terhubung ke room.');
+            } else {
+              setStatusError(msg.message || 'Gagal terhubung ke room.');
+              setConnStatus('DISCONNECTED');
+            }
+          } else if (msg.type === 'controller:kicked') {
+            stopConnectionCleanly(
+              msg.message || 'Koneksi controller diputus oleh Host Laptop.',
+            );
           } else if (msg.type === 'match:state' && msg.state) {
             setMatchBanner(msg.state);
           } else if (msg.type === 'controller:haptic') {
@@ -296,7 +404,7 @@ export function MobileController({
       };
 
       ws.onerror = () => {
-        if (!opened && !unmountedRef.current) {
+        if (!opened && !unmountedRef.current && !manualStopRef.current) {
           clearTimeout(openTimeout);
           ws.close();
           connectViaCloudWss(cleanCode);
@@ -305,7 +413,7 @@ export function MobileController({
 
       ws.onclose = () => {
         clearTimeout(openTimeout);
-        if (unmountedRef.current) return;
+        if (unmountedRef.current || manualStopRef.current) return;
         if (activeModeRef.current !== 'ws') return;
         setConnStatus('DISCONNECTED');
         reconnectTimerRef.current = window.setTimeout(() => {
@@ -313,18 +421,24 @@ export function MobileController({
         }, 1800);
       };
     },
-    [connectViaCloudWss, deviceName],
+    [connectViaCloudWss, stopConnectionCleanly],
   );
 
   const connectToRoom = useCallback(
-    async (codeToJoin: string) => {
+    async (codeToJoin: string, targetSlot?: ControllerSlot) => {
       const clean = codeToJoin.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (!clean) {
-        setStatusError('Masukkan Room ID dari layar laptop.');
+        setStatusError('Masukkan Room Code dari layar laptop.');
         setConnStatus('DISCONNECTED');
         return;
       }
 
+      if (targetSlot === 1 || targetSlot === 2) {
+        requestedSlotRef.current = targetSlot;
+        setSelectedSlot(targetSlot);
+      }
+
+      manualStopRef.current = false;
       setStatusError(null);
       setConnStatus('CONNECTING');
 
@@ -358,7 +472,7 @@ export function MobileController({
   useEffect(() => {
     unmountedRef.current = false;
     if (initialCode) {
-      connectToRoom(initialCode);
+      connectToRoom(initialCode, initialSlot);
     }
 
     const handleBeforeUnload = () => {
@@ -379,7 +493,7 @@ export function MobileController({
       wsRef.current?.close();
       mqttRef.current?.close();
     };
-  }, [initialCode, connectToRoom]);
+  }, [initialCode, initialSlot, connectToRoom]);
 
   // Virtual Analog Stick Pointer Handlers
   const maxRadius = 56;
@@ -459,18 +573,22 @@ export function MobileController({
   // Pairing Screen if not yet joined
   if (!joinedCode) {
     return (
-      <div className="w-full h-full bg-[#080B12] text-slate-100 flex items-center justify-center p-6">
-        <div className="w-full max-w-md bg-[#0E1422] border border-slate-800 rounded-2xl p-6 space-y-5">
+      <div className="w-full h-full bg-[#060A15] text-slate-100 flex items-center justify-center p-5 overflow-y-auto">
+        <div className="w-full max-w-md bg-[#0C1427] border border-sky-400/20 rounded-2xl p-6 space-y-5 shadow-2xl">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <Smartphone className="w-6 h-6 text-emerald-400" />
+              <Smartphone className="w-6 h-6 text-cyan-400 shrink-0" />
               <div>
-                <h1 className="font-display text-2xl font-bold text-white">FOOTBALL LEGENDS CONTROLLER</h1>
-                <p className="text-xs text-slate-400">Masukkan Room ID dari layar laptop</p>
+                <h1 className="font-display text-2xl font-bold text-white">
+                  FOOTBALL LEGENDS <span className="text-cyan-400">CONTROLLER</span>
+                </h1>
+                <p className="text-xs text-slate-400">
+                  Masukkan Room Code & pilih slot stik HP
+                </p>
               </div>
             </div>
             <span
-              className={`text-[11px] font-mono-tabular font-bold px-2 py-1 rounded border ${
+              className={`text-[11px] font-mono-tabular font-bold px-2 py-1 rounded border shrink-0 ${
                 connStatus === 'CONNECTED'
                   ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
                   : connStatus === 'CONNECTING'
@@ -485,42 +603,74 @@ export function MobileController({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              connectToRoom(roomInput);
+              void connectToRoom(roomInput, selectedSlot);
             }}
             className="space-y-4"
           >
             <div>
-              <label className="block text-xs text-slate-400 mb-1.5">ROOM ID</label>
+              <label className="block text-xs text-slate-400 mb-1.5">ROOM CODE</label>
               <input
                 value={roomInput}
                 onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-                placeholder="Contoh: K9F482"
+                placeholder="Contoh: BOLA26"
                 maxLength={8}
-                className="w-full bg-[#080B12] border border-slate-700 rounded-xl px-4 py-3 text-center font-mono-tabular text-3xl font-bold tracking-[0.22em] text-emerald-400 focus:outline-none focus:border-emerald-400"
+                className="w-full bg-[#070B16] border border-slate-700 rounded-xl px-4 py-3 text-center font-mono-tabular text-3xl font-bold tracking-[0.22em] text-cyan-300 focus:outline-none focus:border-cyan-400"
               />
             </div>
 
             <div>
-              <label className="block text-xs text-slate-400 mb-1.5">NAMA PERANGKAT</label>
+              <label className="block text-xs text-slate-400 mb-1.5">PILIH SLOT CONTROLLER</label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedSlot(1)}
+                  className={`py-2.5 px-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    selectedSlot === 1
+                      ? 'bg-cyan-500/15 border-cyan-400 text-white'
+                      : 'bg-[#070B16] border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="font-display text-base font-bold text-cyan-300">PLAYER 1</div>
+                  <div className="text-[11px] text-slate-400">Kontrol Tim Kandang</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSlot(2)}
+                  className={`py-2.5 px-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    selectedSlot === 2
+                      ? 'bg-amber-500/15 border-amber-400 text-white'
+                      : 'bg-[#070B16] border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="font-display text-base font-bold text-amber-300">PLAYER 2</div>
+                  <div className="text-[11px] text-slate-400">Kontrol Tim Tandang</div>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-400 mb-1.5">NAMA PERANGKAT / PEMAIN</label>
               <input
                 value={deviceName}
                 onChange={(e) => setDeviceName(e.target.value)}
                 maxLength={24}
-                className="w-full bg-[#080B12] border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
+                className="w-full bg-[#070B16] border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-cyan-400"
               />
             </div>
 
             {statusError && (
-              <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
+              <div className="text-xs text-rose-300 bg-rose-500/15 border border-rose-500/40 rounded-lg px-3 py-2.5">
                 {statusError}
               </div>
             )}
 
             <button
               type="submit"
-              className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl cursor-pointer"
+              className="w-full py-3.5 bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-[#060A15] font-extrabold rounded-xl cursor-pointer"
             >
-              {connStatus === 'CONNECTING' ? 'Menghubungkan...' : 'Connect Gamepad'}
+              {connStatus === 'CONNECTING'
+                ? `Menghubungkan ke Player ${selectedSlot}...`
+                : `Connect sebagai Player ${selectedSlot}`}
             </button>
           </form>
         </div>
@@ -528,30 +678,36 @@ export function MobileController({
     );
   }
 
+  const isP1 = slot === 1;
+  const activeControlledLabel =
+    slot === 2
+      ? matchBanner.p2ActivePlayer || 'Controlling Away Team'
+      : matchBanner.activePlayer || 'Controlling Home Team';
+
   return (
     <div
-      className="relative w-full h-full bg-[#090E1A] text-white overflow-hidden touch-none-strict flex flex-col justify-between p-3 sm:p-5"
+      className="relative w-full h-full bg-[#070C1A] text-white overflow-hidden touch-none-strict flex flex-col justify-between p-3 sm:p-5"
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Portrait Orientation Tip */}
       {isPortrait && (
-        <div className="fixed inset-0 z-50 bg-[#080B12]/95 flex flex-col items-center justify-center p-6 text-center space-y-4">
-          <RotateCw className="w-12 h-12 text-emerald-400" />
+        <div className="fixed inset-0 z-50 bg-[#060A15]/95 flex flex-col items-center justify-center p-6 text-center space-y-4">
+          <RotateCw className="w-12 h-12 text-cyan-400" />
           <h2 className="font-display text-3xl font-bold">PUTAR HP KE LANDSCAPE</h2>
           <p className="text-sm text-slate-400 max-w-xs">
-            Controller dirancang horizontal seperti stik PlayStation agar jempol kiri & kanan nyaman bermain.
+            Stik PlayStation didesain horizontal agar jempol kiri mengontrol analog dan jempol kanan menekan tombol aksi secara bersamaan.
           </p>
           <button
             onClick={requestFullscreen}
-            className="px-6 py-3 bg-emerald-500 text-slate-950 font-bold rounded-xl"
+            className="px-6 py-3 bg-gradient-to-r from-cyan-400 to-blue-500 text-[#060A15] font-extrabold rounded-xl"
           >
             Aktifkan Layar Penuh
           </button>
         </div>
       )}
 
-      {/* Top Shoulder Row: L1 (Switch) · Match Status · R1 (Sprint) */}
-      <div className="flex items-center justify-between gap-4 z-10">
+      {/* Top Shoulder Row: L1 (Switch) · Match & Slot Telemetry · R1 (Sprint) */}
+      <div className="flex items-center justify-between gap-2 sm:gap-4 z-10">
         {/* L1 Shoulder Trigger */}
         <button
           onPointerDown={(e) => {
@@ -561,9 +717,9 @@ export function MobileController({
           }}
           onPointerUp={() => setButtonState('switchPlayer', false)}
           onPointerCancel={() => setButtonState('switchPlayer', false)}
-          className={`min-w-[116px] h-12 rounded-xl border-2 font-display text-lg font-bold tracking-wider transition-transform cursor-pointer ${
+          className={`min-w-[104px] sm:min-w-[122px] h-12 rounded-xl border-2 font-display text-base sm:text-lg font-bold tracking-wider transition-transform cursor-pointer ${
             pressed.switchPlayer
-              ? 'bg-sky-500 border-sky-300 text-slate-950 scale-95'
+              ? 'bg-sky-400 border-white text-slate-950 scale-95'
               : 'bg-slate-900/90 border-slate-700 text-slate-100'
           }`}
         >
@@ -571,41 +727,64 @@ export function MobileController({
         </button>
 
         {/* Center Match Telemetry & Connection Status Strip */}
-        <div className="flex items-center gap-3 bg-[#0E1422] border border-slate-800 rounded-xl px-4 py-1.5">
+        <div className="flex items-center gap-2 sm:gap-3 bg-[#0D1528] border border-sky-400/25 rounded-xl px-3 sm:px-4 py-1.5 overflow-x-auto">
+          <span
+            className={`px-2 py-0.5 rounded font-mono-tabular text-[11px] font-extrabold border shrink-0 ${
+              isP1
+                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-300'
+                : 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+            }`}
+          >
+            P{slot} · {isP1 ? 'HOME' : 'AWAY'}
+          </span>
+
           {connStatus === 'CONNECTED' ? (
-            <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
           ) : (
-            <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
+            <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
           )}
           <span
-            className={`font-mono-tabular text-[11px] font-bold ${
+            className={`font-mono-tabular text-[11px] font-bold shrink-0 ${
               connStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
             {connStatus}
           </span>
-          <div className="font-mono-tabular text-xs font-bold text-slate-200 whitespace-nowrap">
+
+          <div className="hidden sm:block font-mono-tabular text-xs font-bold text-slate-200 whitespace-nowrap">
             {matchBanner.homeName
               ? `${matchBanner.homeName} ${matchBanner.homeScore ?? 0}-${matchBanner.awayScore ?? 0} ${matchBanner.awayName} · ${matchBanner.clock ?? '00:00'}`
-              : `ROOM ${joinedCode} · P${slot}`}
+              : `ROOM ${joinedCode}`}
           </div>
+
           <button
             onPointerDown={(e) => {
               e.preventDefault();
               setButtonState('pause', true);
             }}
             onPointerUp={() => setButtonState('pause', false)}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-200 active:scale-90"
+            onPointerCancel={() => setButtonState('pause', false)}
+            className="p-1.5 rounded-lg bg-slate-800 text-slate-200 active:scale-90 cursor-pointer shrink-0"
             aria-label="Pause"
+            title="Pause Match"
           >
             <Pause className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={requestFullscreen}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-200 active:scale-90"
+            className="p-1.5 rounded-lg bg-slate-800 text-slate-200 active:scale-90 cursor-pointer shrink-0"
             aria-label="Fullscreen"
+            title="Fullscreen"
           >
             <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleDisconnectClick}
+            className="p-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-300 active:scale-90 cursor-pointer shrink-0"
+            aria-label="Disconnect"
+            title="Disconnect Controller"
+          >
+            <LogOut className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -618,9 +797,9 @@ export function MobileController({
           }}
           onPointerUp={() => setButtonState('sprint', false)}
           onPointerCancel={() => setButtonState('sprint', false)}
-          className={`min-w-[116px] h-12 rounded-xl border-2 font-display text-lg font-bold tracking-wider transition-transform cursor-pointer ${
+          className={`min-w-[104px] sm:min-w-[122px] h-12 rounded-xl border-2 font-display text-base sm:text-lg font-bold tracking-wider transition-transform cursor-pointer ${
             pressed.sprint
-              ? 'bg-amber-400 border-amber-200 text-slate-950 scale-95'
+              ? 'bg-amber-400 border-white text-slate-950 scale-95'
               : 'bg-slate-900/90 border-slate-700 text-slate-100'
           }`}
         >
@@ -638,23 +817,27 @@ export function MobileController({
             onPointerMove={onStickPointerMove}
             onPointerUp={onStickPointerUp}
             onPointerCancel={onStickPointerUp}
-            className="relative w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-slate-900/80 border-2 border-slate-700 shadow-inner flex items-center justify-center touch-none-strict"
+            className={`relative w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-slate-900/85 border-2 shadow-inner flex items-center justify-center touch-none-strict ${
+              isP1 ? 'border-cyan-400/50' : 'border-amber-400/50'
+            }`}
           >
             <div className="pointer-events-none absolute inset-4 rounded-full border border-slate-700/60" />
             <div className="pointer-events-none absolute w-full h-[1px] bg-slate-800" />
             <div className="pointer-events-none absolute h-full w-[1px] bg-slate-800" />
 
             <div
-              className="pointer-events-none w-20 h-20 rounded-full bg-gradient-to-b from-slate-600 to-slate-800 border-2 border-sky-400/80 shadow-xl flex items-center justify-center"
+              className={`pointer-events-none w-20 h-20 rounded-full bg-gradient-to-b from-slate-600 to-slate-800 border-2 shadow-xl flex items-center justify-center ${
+                isP1 ? 'border-cyan-400' : 'border-amber-400'
+              }`}
               style={{
                 transform: `translate(${stickOffset.x}px, ${stickOffset.y}px)`,
               }}
             >
-              <div className="w-9 h-9 rounded-full bg-slate-900/70 border border-slate-500/40" />
+              <div className="w-9 h-9 rounded-full bg-slate-900/75 border border-slate-500/40" />
             </div>
           </div>
-          <span className="text-[11px] font-medium text-slate-400">
-            {matchBanner.activePlayer ? `Controlling: ${matchBanner.activePlayer}` : 'ANALOG MOVE'}
+          <span className="text-[11px] font-medium text-slate-300">
+            {deviceName} · {activeControlledLabel}
           </span>
         </div>
 

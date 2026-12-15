@@ -143,6 +143,9 @@ export interface MatchHudState {
   activePlayerNumber: number;
   activePlayerStamina: number;
   activePlayerRole: PlayerRole;
+  awayActivePlayerName?: string;
+  awayActivePlayerNumber?: number;
+  awayActivePlayerRole?: PlayerRole;
   shotPower: number; // 0..1
   bannerText: string | null;
   bannerSubtext: string | null;
@@ -167,8 +170,10 @@ export interface ControllerInputState {
   };
 }
 
+export type ControllerSlot = 1 | 2;
+
 export interface ConnectedControllerInfo {
   id: string;
   deviceName: string;
-  slot: number;
+  slot: ControllerSlot;
 }

@@ -4,6 +4,7 @@ import { soundEngine } from '../audio/SoundEngine';
 import { STADIUMS } from '../data/stadiums';
 import {
   ControllerInputState,
+  ControllerSlot,
   MatchHudState,
   MatchMode,
   MatchPhase,
@@ -144,6 +145,7 @@ export class MatchEngine {
   private lastGuestInputSeq = 0;
   private awayChargingShot = false;
   private awayShotPower = 0;
+  private localTwoPlayerActive = false;
 
   private guestInputSeq = 0;
   private guestInputTimer = 0;
@@ -168,6 +170,19 @@ export class MatchEngine {
     },
   };
   private prevRemoteButtons = { ...this.remoteInput.buttons };
+  private awayRemoteInput: ControllerInputState = {
+    analog: { x: 0, y: 0 },
+    buttons: {
+      pass: false,
+      shoot: false,
+      tackle: false,
+      through: false,
+      sprint: false,
+      switchPlayer: false,
+      pause: false,
+    },
+  };
+  private prevAwayRemoteButtons = { ...this.awayRemoteInput.buttons };
 
   private phase: MatchPhase = 'pre_kickoff';
   private half: 1 | 2 = 1;
@@ -470,9 +485,54 @@ export class MatchEngine {
     } else {
       this.controlledPlayer = homeSt;
       this.setActivePlayer(this.controlledPlayer);
-      if (this.onlineConfig?.role === 'host' && awaySt) {
+      if (this.isHumanAwayEnabled && awaySt) {
         this.setAwayActivePlayer(awaySt);
       }
+    }
+  }
+
+  private get isHumanAwayEnabled(): boolean {
+    return (
+      this.mode !== 'training' &&
+      (this.onlineConfig?.role === 'host' || this.localTwoPlayerActive)
+    );
+  }
+
+  public setRemoteAwayActive(active: boolean) {
+    if (this.onlineConfig || this.mode === 'training') return;
+    if (this.localTwoPlayerActive === active) return;
+    this.localTwoPlayerActive = active;
+
+    if (active) {
+      const awayTarget =
+        this.awayControlledPlayer ??
+        this.players.find((p) => p.team === 'away' && p.profile.number === 9) ??
+        this.players.find((p) => p.team === 'away' && p.profile.role !== 'GK') ??
+        null;
+      if (awayTarget) {
+        this.setAwayActivePlayer(awayTarget);
+      }
+    } else {
+      if (this.awayControlledPlayer) {
+        this.awayControlledPlayer.rig.selectionRing.visible = false;
+        this.awayControlledPlayer.rig.overheadMarker.visible = false;
+        this.awayControlledPlayer = null;
+      }
+      this.awayChargingShot = false;
+      this.awayShotPower = 0;
+      this.awayRemoteInput = {
+        analog: { x: 0, y: 0 },
+        buttons: {
+          pass: false,
+          shoot: false,
+          tackle: false,
+          through: false,
+          sprint: false,
+          switchPlayer: false,
+          pause: false,
+        },
+      };
+      this.prevAwayRemoteButtons = { ...this.awayRemoteInput.buttons };
     }
   }
 
@@ -569,7 +629,7 @@ export class MatchEngine {
     } else {
       const homeStriker = this.players.find((p) => p.team === 'home' && p.profile.number === 9);
       if (homeStriker) this.setActivePlayer(homeStriker);
-      if (this.onlineConfig?.role === 'host') {
+      if (this.isHumanAwayEnabled) {
         const awayStriker = this.players.find((p) => p.team === 'away' && p.profile.number === 9);
         if (awayStriker) this.setAwayActivePlayer(awayStriker);
       }
@@ -659,10 +719,51 @@ export class MatchEngine {
     }
   };
 
-  public applyRemoteInput(input: ControllerInputState) {
+  public applyRemoteInput(input: ControllerInputState, slot: ControllerSlot = 1) {
+    if (slot === 2) {
+      if (this.onlineConfig || this.mode === 'training') return;
+      if (!this.localTwoPlayerActive) {
+        this.setRemoteAwayActive(true);
+      }
+      this.awayRemoteInput = input;
+
+      if (this.paused) {
+        this.prevAwayRemoteButtons = { ...input.buttons };
+        return;
+      }
+
+      if (input.buttons.switchPlayer && !this.prevAwayRemoteButtons.switchPlayer) {
+        this.actionSwitchPlayer('away');
+      }
+      if (input.buttons.pass && !this.prevAwayRemoteButtons.pass) {
+        this.actionPass('ground', 'away');
+      }
+      if (input.buttons.through && !this.prevAwayRemoteButtons.through) {
+        this.actionPass('through', 'away');
+      }
+      if (input.buttons.tackle && !this.prevAwayRemoteButtons.tackle) {
+        this.actionSlideTackle('away');
+      }
+      if (input.buttons.shoot && !this.prevAwayRemoteButtons.shoot) {
+        this.beginChargeShot('away');
+      } else if (
+        !input.buttons.shoot &&
+        this.prevAwayRemoteButtons.shoot &&
+        this.awayChargingShot
+      ) {
+        this.releaseShot('away');
+      }
+
+      this.prevAwayRemoteButtons = { ...input.buttons };
+      return;
+    }
+
     this.remoteInput = input;
 
-    if (this.paused) return;
+    if (this.paused) {
+      this.prevRemoteButtons = { ...input.buttons };
+      return;
+    }
 
     if (this.onlineConfig?.role === 'guest') {
       if (input.buttons.switchPlayer && !this.prevRemoteButtons.switchPlayer) {
@@ -825,15 +926,24 @@ export class MatchEngine {
   }
 
   private getMoveVector(team: 'home' | 'away' = 'home'): { mx: number; mz: number; sprinting: boolean } {
-    if (team === 'away' && this.onlineConfig?.role === 'host') {
-      let mx = this.awayOnlineInput.analog.x;
-      let mz = this.awayOnlineInput.analog.y;
+    if (team === 'away') {
+      const source =
+        this.onlineConfig?.role === 'host'
+          ? this.awayOnlineInput
+          : this.localTwoPlayerActive
+            ? this.awayRemoteInput
+            : null;
+      if (!source) {
+        return { mx: 0, mz: 0, sprinting: false };
+      }
+      let mx = source.analog.x;
+      let mz = source.analog.y;
       const mag = Math.hypot(mx, mz);
       if (mag > 1) {
         mx /= mag;
         mz /= mag;
       }
-      return { mx, mz, sprinting: this.awayOnlineInput.buttons.sprint };
+      return { mx, mz, sprinting: source.buttons.sprint };
     }
 
     let mx = 0;
@@ -872,7 +982,7 @@ export class MatchEngine {
 
   private setTeamActor(team: 'home' | 'away', player: PlayerActor) {
     if (team === 'away') {
-      if (this.onlineConfig?.role === 'host') this.setAwayActivePlayer(player);
+      if (this.isHumanAwayEnabled) this.setAwayActivePlayer(player);
     } else {
       this.setActivePlayer(player);
     }
@@ -934,7 +1044,9 @@ export class MatchEngine {
 
   private executeShot(shooter: PlayerActor, power: number) {
     const isHome = shooter.team === 'home';
-    const isHuman = isHome || this.onlineConfig?.role === 'host';
+    const isHuman =
+      (isHome && shooter === this.controlledPlayer) ||
+      (!isHome && this.isHumanAwayEnabled && shooter === this.awayControlledPlayer);
     const targetGoalX = isHome ? HALF_LENGTH : -HALF_LENGTH;
     const { mx, mz } = isHuman ? this.getMoveVector(shooter.team) : { mx: 0, mz: 0 };
 
@@ -1055,7 +1167,7 @@ export class MatchEngine {
       }
     } else {
       this.stats.awayPasses++;
-      if (this.onlineConfig?.role === 'host' && targetMate && targetMate.profile.role !== 'GK') {
+      if (this.isHumanAwayEnabled && targetMate && targetMate.profile.role !== 'GK') {
         this.setAwayActivePlayer(targetMate);
       }
     }
@@ -1360,7 +1472,7 @@ export class MatchEngine {
         const isHumanPenalty =
           this.setPiece === 'penalty' &&
           (this.setPieceTeam === 'home' ||
-            (this.setPieceTeam === 'away' && this.onlineConfig?.role === 'host'));
+            (this.setPieceTeam === 'away' && this.isHumanAwayEnabled));
         if (isHumanPenalty) {
           if (this.phaseTimer < -5.0) {
             const taker = this.getTeamActor(this.setPieceTeam ?? 'home');
@@ -1443,7 +1555,7 @@ export class MatchEngine {
           p.team !== team ||
           p.profile.role === 'GK' ||
           p === this.controlledPlayer ||
-          (this.onlineConfig?.role === 'host' && p === this.awayControlledPlayer)
+          (this.isHumanAwayEnabled && p === this.awayControlledPlayer)
         ) {
           continue;
         }
@@ -1497,7 +1609,7 @@ export class MatchEngine {
       let targetVz = 0;
 
       const isHumanHome = p === this.controlledPlayer;
-      const isHumanAway = this.onlineConfig?.role === 'host' && p === this.awayControlledPlayer;
+      const isHumanAway = this.isHumanAwayEnabled && p === this.awayControlledPlayer;
 
       if (isHumanHome || isHumanAway) {
         const { mx, mz, sprinting } = this.getMoveVector(isHumanAway ? 'away' : 'home');
@@ -1714,7 +1826,7 @@ export class MatchEngine {
       this.ball.vy = 0;
       if (p.team === 'home' && p.profile.role !== 'GK') {
         this.setActivePlayer(p);
-      } else if (this.onlineConfig?.role === 'host' && p.team === 'away' && p.profile.role !== 'GK') {
+      } else if (this.isHumanAwayEnabled && p.team === 'away' && p.profile.role !== 'GK') {
         this.setAwayActivePlayer(p);
       }
     } else if (this.ball.owner.team !== p.team && d < 0.82) {
@@ -1727,7 +1839,7 @@ export class MatchEngine {
       this.ball.lastTouchPlayer = p;
       if (p.team === 'home' && p.profile.role !== 'GK') {
         this.setActivePlayer(p);
-      } else if (this.onlineConfig?.role === 'host' && p.team === 'away' && p.profile.role !== 'GK') {
+      } else if (this.isHumanAwayEnabled && p.team === 'away' && p.profile.role !== 'GK') {
         this.setAwayActivePlayer(p);
       }
       soundEngine.playKick(0.25);
@@ -1816,7 +1928,7 @@ export class MatchEngine {
     } else if (
       this.setPiece === 'penalty' &&
       this.setPieceTeam === 'away' &&
-      this.onlineConfig?.role === 'host'
+      this.isHumanAwayEnabled
     ) {
       const taker =
         this.players.find((p) => p.team === 'away' && p.profile.number === 9) ??
@@ -2114,7 +2226,10 @@ export class MatchEngine {
       }
 
       // Spin selection ring slowly
-      if (p === this.controlledPlayer) {
+      if (
+        p === this.controlledPlayer ||
+        (this.isHumanAwayEnabled && p === this.awayControlledPlayer)
+      ) {
         p.rig.selectionRing.rotation.z += dt * 1.8;
       }
     }
@@ -2187,6 +2302,7 @@ export class MatchEngine {
   }
 
   private emitHud() {
+    const awayActor = this.isHumanAwayEnabled ? this.awayControlledPlayer : null;
     const hud: MatchHudState = {
       phase: this.phase,
       half: this.half,
@@ -2197,6 +2313,9 @@ export class MatchEngine {
       activePlayerNumber: this.controlledPlayer.profile.number,
       activePlayerStamina: this.controlledPlayer.stamina,
       activePlayerRole: this.controlledPlayer.profile.role,
+      awayActivePlayerName: awayActor?.profile.name,
+      awayActivePlayerNumber: awayActor?.profile.number,
+      awayActivePlayerRole: awayActor?.profile.role,
       shotPower: this.shotPower,
       bannerText: this.bannerText,
       bannerSubtext: this.bannerSubtext,
@@ -2208,7 +2327,9 @@ export class MatchEngine {
         x: p.x / HALF_LENGTH,
         z: p.z / HALF_WIDTH,
         team: p.team,
-        isControlled: p === this.controlledPlayer,
+        isControlled:
+          p === this.controlledPlayer ||
+          (this.isHumanAwayEnabled && p === this.awayControlledPlayer),
       })),
       radarBall: {
         x: this.ball.x / HALF_LENGTH,
