@@ -1,32 +1,196 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { MqttWssClient } from '../services/mqttWssClient';
+import {
+  generateRoomCode,
+  generateSessionId,
+  getSameOriginWsUrl,
+  isVercelRuntimeHost,
+  NetworkInfoResponse,
+  TransportMode,
+} from '../services/networkConfig';
 import { ConnectedControllerInfo, ControllerInputState } from '../types/game';
 
+export type ConnectionStatus = 'CONNECTED' | 'CONNECTING' | 'DISCONNECTED';
+
+interface CloudControllerEntry extends ConnectedControllerInfo {
+  lastSeen: number;
+}
+
 export function useHostSocket(onRemoteInput: (input: ControllerInputState) => void) {
-  const [roomCode, setRoomCode] = useState<string>('');
-  const [connected, setConnected] = useState(false);
+  const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode(6));
+  const [sessionId] = useState<string>(() => generateSessionId());
+  const [transportMode, setTransportMode] = useState<TransportMode>(() =>
+    isVercelRuntimeHost() ? 'cloud-wss' : 'ws',
+  );
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('CONNECTING');
   const [controllers, setControllers] = useState<ConnectedControllerInfo[]>([]);
+  const [netInfo, setNetInfo] = useState<NetworkInfoResponse | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
+  const mqttRef = useRef<MqttWssClient | null>(null);
+  const cloudControllersRef = useRef<Map<string, CloudControllerEntry>>(new Map());
+  const lastMatchStateRef = useRef<Record<string, unknown> | null>(null);
+
   const inputCbRef = useRef(onRemoteInput);
   inputCbRef.current = onRemoteInput;
-  const roomCodeRef = useRef<string>('');
+  const roomCodeRef = useRef<string>(roomCode);
+  roomCodeRef.current = roomCode;
 
   useEffect(() => {
     let alive = true;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let activeMode: TransportMode = isVercelRuntimeHost() ? 'cloud-wss' : 'ws';
 
-    const connect = () => {
+    const syncCloudControllersList = () => {
+      const list = Array.from(cloudControllersRef.current.values())
+        .sort((a, b) => a.slot - b.slot)
+        .map(({ id, deviceName, slot }) => ({ id, deviceName, slot }));
+      setControllers(list);
+    };
+
+    const startCloudWss = () => {
       if (!alive) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      activeMode = 'cloud-wss';
+      setTransportMode('cloud-wss');
+      setConnectionStatus('CONNECTING');
+
+      mqttRef.current?.close();
+      const client = new MqttWssClient({
+        clientId: `fl26-host-${roomCodeRef.current}-${sessionId}`.slice(0, 23),
+        onConnect: () => {
+          if (!alive) return;
+          setConnectionStatus('CONNECTED');
+          client.subscribe(`fl26/v1/${roomCodeRef.current}/to-host`);
+          client.subscribe(`fl26/v1/${roomCodeRef.current}/${sessionId}/to-host`);
+          client.publish(`fl26/v1/${roomCodeRef.current}/to-ctrl`, {
+            type: 'host:heartbeat',
+            code: roomCodeRef.current,
+            sessionId,
+          });
+        },
+        onMessage: (_topic, payload) => {
+          if (!alive) return;
+          try {
+            const msg = JSON.parse(payload);
+            if (msg.type === 'controller:join' && typeof msg.controllerId === 'string') {
+              const existing = cloudControllersRef.current.get(msg.controllerId);
+              const slot = existing ? existing.slot : cloudControllersRef.current.size + 1;
+              const deviceName =
+                typeof msg.deviceName === 'string' && msg.deviceName.trim()
+                  ? msg.deviceName.trim().slice(0, 28)
+                  : 'Smartphone';
+
+              cloudControllersRef.current.set(msg.controllerId, {
+                id: msg.controllerId,
+                deviceName,
+                slot,
+                lastSeen: Date.now(),
+              });
+              syncCloudControllersList();
+
+              client.publish(`fl26/v1/${roomCodeRef.current}/to-ctrl`, {
+                type: 'controller:joined',
+                code: roomCodeRef.current,
+                sessionId,
+                controllerId: msg.controllerId,
+                slot,
+                matchState: lastMatchStateRef.current,
+              });
+            } else if (msg.type === 'controller:heartbeat' && typeof msg.controllerId === 'string') {
+              const entry = cloudControllersRef.current.get(msg.controllerId);
+              if (entry) {
+                entry.lastSeen = Date.now();
+              }
+            } else if (msg.type === 'controller:leave' && typeof msg.controllerId === 'string') {
+              if (cloudControllersRef.current.delete(msg.controllerId)) {
+                syncCloudControllersList();
+              }
+            } else if (msg.type === 'input:state') {
+              if (typeof msg.controllerId === 'string') {
+                const entry = cloudControllersRef.current.get(msg.controllerId);
+                if (entry) entry.lastSeen = Date.now();
+              }
+              const rawAnalog = msg.analog ?? {};
+              const clamp = (n: unknown) => {
+                const v = Number(n);
+                return Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+              };
+              const rawButtons = msg.buttons ?? {};
+              inputCbRef.current({
+                analog: { x: clamp(rawAnalog.x), y: clamp(rawAnalog.y) },
+                buttons: {
+                  pass: Boolean(rawButtons.pass),
+                  shoot: Boolean(rawButtons.shoot),
+                  tackle: Boolean(rawButtons.tackle),
+                  through: Boolean(rawButtons.through),
+                  sprint: Boolean(rawButtons.sprint),
+                  switchPlayer: Boolean(rawButtons.switchPlayer),
+                  pause: Boolean(rawButtons.pause),
+                },
+              });
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        },
+        onDisconnect: () => {
+          if (!alive) return;
+          setConnectionStatus('DISCONNECTED');
+          reconnectTimer = window.setTimeout(startCloudWss, 1600);
+        },
+      });
+
+      mqttRef.current = client;
+      client.connect();
+
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      heartbeatTimer = window.setInterval(() => {
+        if (!alive) return;
+        client.publish(`fl26/v1/${roomCodeRef.current}/to-ctrl`, {
+          type: 'host:heartbeat',
+          code: roomCodeRef.current,
+          sessionId,
+        });
+        const cutoff = Date.now() - 12000;
+        let removed = false;
+        for (const [id, entry] of cloudControllersRef.current.entries()) {
+          if (entry.lastSeen < cutoff) {
+            cloudControllersRef.current.delete(id);
+            removed = true;
+          }
+        }
+        if (removed) syncCloudControllersList();
+      }, 3000);
+    };
+
+    const startSameOriginWs = () => {
+      if (!alive) return;
+      activeMode = 'ws';
+      setTransportMode('ws');
+      setConnectionStatus('CONNECTING');
+
+      const wsUrl = getSameOriginWsUrl();
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
+      let opened = false;
+      const openTimeout = window.setTimeout(() => {
+        if (!opened && alive) {
+          ws.close();
+          startCloudWss();
+        }
+      }, 2400);
+
       ws.onopen = () => {
+        opened = true;
+        clearTimeout(openTimeout);
         if (!alive) return;
-        setConnected(true);
+        setConnectionStatus('CONNECTED');
         ws.send(
           JSON.stringify({
             type: 'host:register',
-            code: roomCodeRef.current || undefined,
+            code: roomCodeRef.current,
           }),
         );
       };
@@ -58,40 +222,99 @@ export function useHostSocket(onRemoteInput: (input: ControllerInputState) => vo
         }
       };
 
+      ws.onerror = () => {
+        if (!opened && alive) {
+          clearTimeout(openTimeout);
+          ws.close();
+          startCloudWss();
+        }
+      };
+
       ws.onclose = () => {
+        clearTimeout(openTimeout);
         if (!alive) return;
-        setConnected(false);
-        reconnectTimer = window.setTimeout(connect, 1800);
+        if (activeMode !== 'ws') return;
+        setConnectionStatus('DISCONNECTED');
+        if (opened) {
+          reconnectTimer = window.setTimeout(startSameOriginWs, 1800);
+        } else {
+          startCloudWss();
+        }
       };
     };
 
-    connect();
+    fetch('/api/network-info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info: NetworkInfoResponse | null) => {
+        if (!alive) return;
+        if (info) setNetInfo(info);
+        if (info?.wsSupported === false || isVercelRuntimeHost()) {
+          startCloudWss();
+        } else {
+          startSameOriginWs();
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        if (isVercelRuntimeHost()) {
+          startCloudWss();
+        } else {
+          startSameOriginWs();
+        }
+      });
 
     return () => {
       alive = false;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       wsRef.current?.close();
+      mqttRef.current?.close();
     };
-  }, []);
+  }, [sessionId]);
 
-  const sendMatchState = useCallback((state: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'host:match-state', state }));
-    }
-  }, []);
+  const sendMatchState = useCallback(
+    (state: Record<string, unknown>) => {
+      lastMatchStateRef.current = state;
+      if (transportMode === 'cloud-wss') {
+        mqttRef.current?.publish(`fl26/v1/${roomCodeRef.current}/to-ctrl`, {
+          type: 'match:state',
+          state,
+        });
+        return;
+      }
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'host:match-state', state }));
+      }
+    },
+    [transportMode],
+  );
 
-  const sendHaptic = useCallback((event: string) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'host:haptic', event }));
-    }
-  }, []);
+  const sendHaptic = useCallback(
+    (event: string) => {
+      if (transportMode === 'cloud-wss') {
+        mqttRef.current?.publish(`fl26/v1/${roomCodeRef.current}/to-ctrl`, {
+          type: 'controller:haptic',
+          event,
+        });
+        return;
+      }
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'host:haptic', event }));
+      }
+    },
+    [transportMode],
+  );
 
   return {
     roomCode,
-    connected,
+    sessionId,
+    transportMode,
+    connectionStatus,
+    connected: connectionStatus === 'CONNECTED',
     controllers,
+    netInfo,
     sendMatchState,
     sendHaptic,
   };

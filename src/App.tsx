@@ -6,6 +6,7 @@ import { MobileController } from './components/MobileController';
 import { STADIUMS } from './data/stadiums';
 import { INITIAL_TEAMS } from './data/teams';
 import { useHostSocket } from './hooks/useHostSocket';
+import { TransportMode } from './services/networkConfig';
 import { ControllerInputState, MatchMode, MatchSettings, Team } from './types/game';
 
 export default function App() {
@@ -13,14 +14,27 @@ export default function App() {
     const path = window.location.pathname;
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code') ?? '';
+    const session = params.get('session') ?? '';
+    const rawMode = params.get('mode');
+    const mode: TransportMode | undefined =
+      rawMode === 'cloud-wss' || rawMode === 'ws' ? rawMode : undefined;
+
     return {
       isController: path.startsWith('/controller'),
       code,
+      session,
+      mode,
     };
   }, []);
 
   if (controllerRoute.isController) {
-    return <MobileController initialCode={controllerRoute.code} />;
+    return (
+      <MobileController
+        initialCode={controllerRoute.code}
+        initialSession={controllerRoute.session}
+        initialMode={controllerRoute.mode}
+      />
+    );
   }
 
   return <DesktopGameApp />;
@@ -49,8 +63,16 @@ function DesktopGameApp() {
     remoteListenerRef.current?.(input);
   }, []);
 
-  const { roomCode, connected, controllers, sendMatchState, sendHaptic } =
-    useHostSocket(handleRemoteInput);
+  const {
+    roomCode,
+    sessionId,
+    transportMode,
+    connectionStatus,
+    controllers,
+    netInfo,
+    sendMatchState,
+    sendHaptic,
+  } = useHostSocket(handleRemoteInput);
 
   const registerRemoteInputListener = useCallback(
     (cb: ((input: ControllerInputState) => void) | null) => {
@@ -87,6 +109,7 @@ function DesktopGameApp() {
           awayTeam={awayTeam}
           settings={settings}
           roomCode={roomCode}
+          connectionStatus={connectionStatus}
           controllers={controllers}
           onSelectHomeTeam={setHomeTeam}
           onSelectAwayTeam={setAwayTeam}
@@ -100,7 +123,10 @@ function DesktopGameApp() {
       {showControllerModal && (
         <ControllerConnectModal
           roomCode={roomCode}
-          wsConnected={connected}
+          sessionId={sessionId}
+          transportMode={transportMode}
+          connectionStatus={connectionStatus}
+          netInfo={netInfo}
           controllers={controllers}
           onClose={() => setShowControllerModal(false)}
         />

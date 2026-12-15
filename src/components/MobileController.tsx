@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Maximize2, Pause, RotateCw, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import { MqttWssClient } from '../services/mqttWssClient';
+import {
+  getSameOriginWsUrl,
+  isVercelRuntimeHost,
+  NetworkInfoResponse,
+  TransportMode,
+} from '../services/networkConfig';
 import { ControllerInputState } from '../types/game';
 
 interface MobileControllerProps {
   initialCode: string;
+  initialSession?: string;
+  initialMode?: TransportMode;
 }
 
 interface RemoteMatchBanner {
@@ -15,7 +24,11 @@ interface RemoteMatchBanner {
   activePlayer?: string;
 }
 
-export function MobileController({ initialCode }: MobileControllerProps) {
+export function MobileController({
+  initialCode,
+  initialSession = '',
+  initialMode,
+}: MobileControllerProps) {
   const [roomInput, setRoomInput] = useState(initialCode);
   const [deviceName, setDeviceName] = useState(() => {
     if (typeof navigator === 'undefined') return 'Smartphone';
@@ -28,11 +41,12 @@ export function MobileController({ initialCode }: MobileControllerProps) {
   const [joinedCode, setJoinedCode] = useState<string | null>(null);
   const [slot, setSlot] = useState<number>(1);
   const [statusError, setStatusError] = useState<string | null>(null);
-  const [wsOpen, setWsOpen] = useState(false);
+  const [connStatus, setConnStatus] = useState<'CONNECTED' | 'CONNECTING' | 'DISCONNECTED'>(
+    initialCode ? 'CONNECTING' : 'DISCONNECTED',
+  );
   const [matchBanner, setMatchBanner] = useState<RemoteMatchBanner>({});
   const [isPortrait, setIsPortrait] = useState(false);
 
-  // Analog & button visual states
   const [stickOffset, setStickOffset] = useState({ x: 0, y: 0 });
   const [pressed, setPressed] = useState<ControllerInputState['buttons']>({
     pass: false,
@@ -44,7 +58,21 @@ export function MobileController({ initialCode }: MobileControllerProps) {
     pause: false,
   });
 
+  const controllerIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().slice(0, 12)
+      : `ctrl_${Math.random().toString(36).slice(2, 10)}`,
+  );
   const wsRef = useRef<WebSocket | null>(null);
+  const mqttRef = useRef<MqttWssClient | null>(null);
+  const activeModeRef = useRef<TransportMode>(
+    initialMode ?? (isVercelRuntimeHost() ? 'cloud-wss' : 'ws'),
+  );
+  const activeRoomRef = useRef<string>(initialCode);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+
   const inputRef = useRef<ControllerInputState>({
     analog: { x: 0, y: 0 },
     buttons: {
@@ -72,78 +100,284 @@ export function MobileController({ initialCode }: MobileControllerProps) {
   }, []);
 
   const sendInputNow = useCallback(() => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(
-        JSON.stringify({
-          type: 'input:state',
-          analog: inputRef.current.analog,
-          buttons: inputRef.current.buttons,
-        }),
-      );
-    }
-  }, []);
+    const payload = {
+      type: 'input:state',
+      controllerId: controllerIdRef.current,
+      analog: inputRef.current.analog,
+      buttons: inputRef.current.buttons,
+    };
 
-  const connectToRoom = useCallback((codeToJoin: string) => {
-    const clean = codeToJoin.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (!clean) {
-      setStatusError('Masukkan kode room dari layar laptop.');
+    if (activeModeRef.current === 'cloud-wss') {
+      const code = activeRoomRef.current;
+      if (!code) return;
+      mqttRef.current?.publish(`fl26/v1/${code}/to-host`, payload);
       return;
     }
 
-    setStatusError(null);
-    wsRef.current?.close();
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
+  const clearTimers = () => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (heartbeatTimerRef.current) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+  };
 
-    ws.onopen = () => {
-      setWsOpen(true);
-      ws.send(
-        JSON.stringify({
-          type: 'controller:join',
-          code: clean,
-          deviceName,
-        }),
-      );
-    };
+  const connectViaCloudWss = useCallback(
+    (cleanCode: string) => {
+      if (unmountedRef.current) return;
+      clearTimers();
+      wsRef.current?.close();
+      mqttRef.current?.close();
 
-    ws.onmessage = (event) => {
+      activeModeRef.current = 'cloud-wss';
+      activeRoomRef.current = cleanCode;
+      setConnStatus('CONNECTING');
+
+      const client = new MqttWssClient({
+        clientId: `fl26-ctrl-${controllerIdRef.current}`.slice(0, 23),
+        onConnect: () => {
+          if (unmountedRef.current) return;
+          client.subscribe(`fl26/v1/${cleanCode}/to-ctrl`);
+
+          const joinTopic = initialSession
+            ? `fl26/v1/${cleanCode}/${initialSession}/to-host`
+            : `fl26/v1/${cleanCode}/to-host`;
+
+          const sendJoin = () => {
+            client.publish(joinTopic, {
+              type: 'controller:join',
+              code: cleanCode,
+              sessionId: initialSession,
+              controllerId: controllerIdRef.current,
+              deviceName,
+            });
+          };
+
+          sendJoin();
+          // Keep retrying join briefly until host acknowledges, then send heartbeats
+          heartbeatTimerRef.current = window.setInterval(() => {
+            if (unmountedRef.current) return;
+            client.publish(`fl26/v1/${cleanCode}/to-host`, {
+              type: 'controller:heartbeat',
+              controllerId: controllerIdRef.current,
+              deviceName,
+            });
+          }, 3000);
+        },
+        onMessage: (_topic, payload) => {
+          if (unmountedRef.current) return;
+          try {
+            const msg = JSON.parse(payload);
+            if (
+              msg.type === 'controller:joined' &&
+              msg.controllerId === controllerIdRef.current
+            ) {
+              setJoinedCode(msg.code || cleanCode);
+              setSlot(msg.slot ?? 1);
+              setConnStatus('CONNECTED');
+              setStatusError(null);
+              if (msg.matchState) setMatchBanner(msg.matchState);
+            } else if (msg.type === 'host:heartbeat' && msg.code === cleanCode) {
+              setJoinedCode((prev) => {
+                if (!prev) {
+                  // Host just came online -> re-send join immediately
+                  client.publish(`fl26/v1/${cleanCode}/to-host`, {
+                    type: 'controller:join',
+                    code: cleanCode,
+                    controllerId: controllerIdRef.current,
+                    deviceName,
+                  });
+                }
+                return prev;
+              });
+            } else if (msg.type === 'match:state' && msg.state) {
+              setConnStatus('CONNECTED');
+              setMatchBanner(msg.state);
+            } else if (msg.type === 'controller:haptic') {
+              if (navigator.vibrate) {
+                if (msg.event === 'goal') navigator.vibrate([80, 40, 120]);
+                else if (msg.event === 'foul') navigator.vibrate([120]);
+                else navigator.vibrate(25);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        },
+        onDisconnect: () => {
+          if (unmountedRef.current) return;
+          setConnStatus('DISCONNECTED');
+          reconnectTimerRef.current = window.setTimeout(() => {
+            connectViaCloudWss(cleanCode);
+          }, 1600);
+        },
+      });
+
+      mqttRef.current = client;
+      client.connect();
+    },
+    [deviceName, initialSession],
+  );
+
+  const connectViaDirectWs = useCallback(
+    (cleanCode: string) => {
+      if (unmountedRef.current) return;
+      clearTimers();
+      wsRef.current?.close();
+      mqttRef.current?.close();
+
+      activeModeRef.current = 'ws';
+      activeRoomRef.current = cleanCode;
+      setConnStatus('CONNECTING');
+
+      const ws = new WebSocket(getSameOriginWsUrl());
+      wsRef.current = ws;
+
+      let opened = false;
+      const openTimeout = window.setTimeout(() => {
+        if (!opened && !unmountedRef.current) {
+          ws.close();
+          connectViaCloudWss(cleanCode);
+        }
+      }, 2400);
+
+      ws.onopen = () => {
+        opened = true;
+        clearTimeout(openTimeout);
+        if (unmountedRef.current) return;
+        ws.send(
+          JSON.stringify({
+            type: 'controller:join',
+            code: cleanCode,
+            deviceName,
+          }),
+        );
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data));
+          if (msg.type === 'controller:joined') {
+            setJoinedCode(msg.code);
+            setSlot(msg.slot ?? 1);
+            setConnStatus('CONNECTED');
+            setStatusError(null);
+            if (msg.matchState) setMatchBanner(msg.matchState);
+          } else if (msg.type === 'room:status') {
+            if (msg.hostOnline === false) {
+              setConnStatus('DISCONNECTED');
+            } else if (msg.hostOnline === true) {
+              setConnStatus('CONNECTED');
+            }
+          } else if (msg.type === 'error') {
+            setStatusError(msg.message || 'Gagal terhubung ke room.');
+            setConnStatus('DISCONNECTED');
+          } else if (msg.type === 'match:state' && msg.state) {
+            setMatchBanner(msg.state);
+          } else if (msg.type === 'controller:haptic') {
+            if (navigator.vibrate) {
+              if (msg.event === 'goal') navigator.vibrate([80, 40, 120]);
+              else if (msg.event === 'foul') navigator.vibrate([120]);
+              else navigator.vibrate(25);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onerror = () => {
+        if (!opened && !unmountedRef.current) {
+          clearTimeout(openTimeout);
+          ws.close();
+          connectViaCloudWss(cleanCode);
+        }
+      };
+
+      ws.onclose = () => {
+        clearTimeout(openTimeout);
+        if (unmountedRef.current) return;
+        if (activeModeRef.current !== 'ws') return;
+        setConnStatus('DISCONNECTED');
+        reconnectTimerRef.current = window.setTimeout(() => {
+          connectViaDirectWs(cleanCode);
+        }, 1800);
+      };
+    },
+    [connectViaCloudWss, deviceName],
+  );
+
+  const connectToRoom = useCallback(
+    async (codeToJoin: string) => {
+      const clean = codeToJoin.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!clean) {
+        setStatusError('Masukkan Room ID dari layar laptop.');
+        setConnStatus('DISCONNECTED');
+        return;
+      }
+
+      setStatusError(null);
+      setConnStatus('CONNECTING');
+
+      if (initialMode === 'cloud-wss' || isVercelRuntimeHost()) {
+        connectViaCloudWss(clean);
+        return;
+      }
+
+      if (initialMode === 'ws') {
+        connectViaDirectWs(clean);
+        return;
+      }
+
       try {
-        const msg = JSON.parse(String(event.data));
-        if (msg.type === 'controller:joined') {
-          setJoinedCode(msg.code);
-          setSlot(msg.slot ?? 1);
-          if (msg.matchState) setMatchBanner(msg.matchState);
-        } else if (msg.type === 'error') {
-          setStatusError(msg.message || 'Gagal terhubung ke room.');
-          setJoinedCode(null);
-        } else if (msg.type === 'match:state' && msg.state) {
-          setMatchBanner(msg.state);
-        } else if (msg.type === 'controller:haptic') {
-          if (navigator.vibrate) {
-            if (msg.event === 'goal') navigator.vibrate([80, 40, 120]);
-            else if (msg.event === 'foul') navigator.vibrate([120]);
-            else navigator.vibrate(25);
+        const res = await fetch('/api/network-info');
+        if (res.ok) {
+          const info: NetworkInfoResponse = await res.json();
+          if (info.wsSupported === false) {
+            connectViaCloudWss(clean);
+            return;
           }
         }
       } catch {
-        // ignore
+        // fallback below
       }
-    };
-
-    ws.onclose = () => {
-      setWsOpen(false);
-    };
-  }, [deviceName]);
+      connectViaDirectWs(clean);
+    },
+    [connectViaCloudWss, connectViaDirectWs, initialMode],
+  );
 
   useEffect(() => {
+    unmountedRef.current = false;
     if (initialCode) {
       connectToRoom(initialCode);
     }
+
+    const handleBeforeUnload = () => {
+      if (activeModeRef.current === 'cloud-wss' && activeRoomRef.current) {
+        mqttRef.current?.publish(`fl26/v1/${activeRoomRef.current}/to-host`, {
+          type: 'controller:leave',
+          controllerId: controllerIdRef.current,
+        });
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
     return () => {
+      unmountedRef.current = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      handleBeforeUnload();
+      clearTimers();
       wsRef.current?.close();
+      mqttRef.current?.close();
     };
   }, [initialCode, connectToRoom]);
 
@@ -200,7 +434,6 @@ export function MobileController({ initialCode }: MobileControllerProps) {
     sendInputNow();
   };
 
-  // Multi-touch Action Button Helpers
   const setButtonState = (
     key: keyof ControllerInputState['buttons'],
     down: boolean,
@@ -223,17 +456,30 @@ export function MobileController({ initialCode }: MobileControllerProps) {
     scr.orientation?.lock?.('landscape').catch(() => {});
   };
 
-  // Pairing Screen if not connected yet
+  // Pairing Screen if not yet joined
   if (!joinedCode) {
     return (
       <div className="w-full h-full bg-[#080B12] text-slate-100 flex items-center justify-center p-6">
         <div className="w-full max-w-md bg-[#0E1422] border border-slate-800 rounded-2xl p-6 space-y-5">
-          <div className="flex items-center gap-3">
-            <Smartphone className="w-6 h-6 text-emerald-400" />
-            <div>
-              <h1 className="font-display text-2xl font-bold text-white">FOOTBALL LEGENDS CONTROLLER</h1>
-              <p className="text-xs text-slate-400">Masukkan kode room dari layar laptop</p>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Smartphone className="w-6 h-6 text-emerald-400" />
+              <div>
+                <h1 className="font-display text-2xl font-bold text-white">FOOTBALL LEGENDS CONTROLLER</h1>
+                <p className="text-xs text-slate-400">Masukkan Room ID dari layar laptop</p>
+              </div>
             </div>
+            <span
+              className={`text-[11px] font-mono-tabular font-bold px-2 py-1 rounded border ${
+                connStatus === 'CONNECTED'
+                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40'
+                  : connStatus === 'CONNECTING'
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                    : 'bg-rose-500/15 text-rose-400 border-rose-500/40'
+              }`}
+            >
+              {connStatus}
+            </span>
           </div>
 
           <form
@@ -244,13 +490,13 @@ export function MobileController({ initialCode }: MobileControllerProps) {
             className="space-y-4"
           >
             <div>
-              <label className="block text-xs text-slate-400 mb-1.5">KODE ROOM</label>
+              <label className="block text-xs text-slate-400 mb-1.5">ROOM ID</label>
               <input
                 value={roomInput}
                 onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-                placeholder="Contoh: 4829"
-                maxLength={6}
-                className="w-full bg-[#080B12] border border-slate-700 rounded-xl px-4 py-3 text-center font-mono-tabular text-3xl font-bold tracking-[0.25em] text-emerald-400 focus:outline-none focus:border-emerald-400"
+                placeholder="Contoh: K9F482"
+                maxLength={8}
+                className="w-full bg-[#080B12] border border-slate-700 rounded-xl px-4 py-3 text-center font-mono-tabular text-3xl font-bold tracking-[0.22em] text-emerald-400 focus:outline-none focus:border-emerald-400"
               />
             </div>
 
@@ -274,7 +520,7 @@ export function MobileController({ initialCode }: MobileControllerProps) {
               type="submit"
               className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl cursor-pointer"
             >
-              Connect Gamepad
+              {connStatus === 'CONNECTING' ? 'Menghubungkan...' : 'Connect Gamepad'}
             </button>
           </form>
         </div>
@@ -324,13 +570,20 @@ export function MobileController({ initialCode }: MobileControllerProps) {
           L1 · SWITCH
         </button>
 
-        {/* Center Match Telemetry Strip */}
+        {/* Center Match Telemetry & Connection Status Strip */}
         <div className="flex items-center gap-3 bg-[#0E1422] border border-slate-800 rounded-xl px-4 py-1.5">
-          {wsOpen ? (
+          {connStatus === 'CONNECTED' ? (
             <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
           ) : (
             <WifiOff className="w-4 h-4 text-rose-400 shrink-0" />
           )}
+          <span
+            className={`font-mono-tabular text-[11px] font-bold ${
+              connStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            {connStatus}
+          </span>
           <div className="font-mono-tabular text-xs font-bold text-slate-200 whitespace-nowrap">
             {matchBanner.homeName
               ? `${matchBanner.homeName} ${matchBanner.homeScore ?? 0}-${matchBanner.awayScore ?? 0} ${matchBanner.awayName} · ${matchBanner.clock ?? '00:00'}`
@@ -387,12 +640,10 @@ export function MobileController({ initialCode }: MobileControllerProps) {
             onPointerCancel={onStickPointerUp}
             className="relative w-44 h-44 sm:w-48 sm:h-48 rounded-full bg-slate-900/80 border-2 border-slate-700 shadow-inner flex items-center justify-center touch-none-strict"
           >
-            {/* Crosshair guide */}
             <div className="pointer-events-none absolute inset-4 rounded-full border border-slate-700/60" />
             <div className="pointer-events-none absolute w-full h-[1px] bg-slate-800" />
             <div className="pointer-events-none absolute h-full w-[1px] bg-slate-800" />
 
-            {/* Movable Thumb Knob */}
             <div
               className="pointer-events-none w-20 h-20 rounded-full bg-gradient-to-b from-slate-600 to-slate-800 border-2 border-sky-400/80 shadow-xl flex items-center justify-center"
               style={{

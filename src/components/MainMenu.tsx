@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { STADIUMS } from '../data/stadiums';
 import { createCustomTeam } from '../data/teams';
+import { ConnectionStatus } from '../hooks/useHostSocket';
 import {
   ConnectedControllerInfo,
   DifficultyLevel,
@@ -30,6 +31,7 @@ interface MainMenuProps {
   awayTeam: Team;
   settings: MatchSettings;
   roomCode: string;
+  connectionStatus: ConnectionStatus;
   controllers: ConnectedControllerInfo[];
   onSelectHomeTeam: (team: Team) => void;
   onSelectAwayTeam: (team: Team) => void;
@@ -45,6 +47,7 @@ export function MainMenu({
   awayTeam,
   settings,
   roomCode,
+  connectionStatus,
   controllers,
   onSelectHomeTeam,
   onSelectAwayTeam,
@@ -225,8 +228,12 @@ export function MainMenu({
                       <Smartphone className="w-5 h-5 text-emerald-400" />
                       <span className="font-display text-xl tracking-wide">CONTROLLER CONNECTION</span>
                     </div>
-                    <span className="font-mono-tabular text-xs text-emerald-400">
-                      Room {roomCode || '....'} · {controllers.length} HP
+                    <span
+                      className={`font-mono-tabular text-xs ${
+                        connectionStatus === 'CONNECTED' ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {connectionStatus} · {roomCode || '------'} · {controllers.length} HP
                     </span>
                   </button>
                 </div>

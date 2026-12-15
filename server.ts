@@ -100,15 +100,30 @@ async function startServer() {
   });
 
   app.get('/api/network-info', (req, res) => {
+    const hostHeader = String((req.headers['x-forwarded-host'] as string) || req.headers.host || '').split(',')[0].trim();
+    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHeader);
+    const forwardedProto = String((req.headers['x-forwarded-proto'] as string) || req.protocol || 'https').split(',')[0].trim();
+    const proto = !isLocalHost || IS_PROD ? 'https' : forwardedProto;
+    const originUrl = hostHeader ? `${proto}://${hostHeader}` : '';
+
+    if (IS_PROD || !isLocalHost) {
+      res.json({
+        port: PORT,
+        localIps: [],
+        primaryLanIp: null,
+        lanUrl: null,
+        originUrl,
+        preferredControllerBase: originUrl,
+        wsSupported: true,
+        isProduction: true,
+      });
+      return;
+    }
+
     const localIps = getLocalIPv4Addresses();
-    const forwardedProto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.headers.host || `localhost:${PORT}`;
-    const originUrl = `${forwardedProto.split(',')[0].trim()}://${hostHeader.split(',')[0].trim()}`;
     const primaryLanIp = localIps[0] ?? null;
     const lanUrl = primaryLanIp ? `http://${primaryLanIp}:${PORT}` : null;
-
-    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHeader);
-    const preferredControllerBase = isLocalHost && lanUrl ? lanUrl : originUrl;
+    const preferredControllerBase = lanUrl || originUrl;
 
     res.json({
       port: PORT,
@@ -117,6 +132,8 @@ async function startServer() {
       lanUrl,
       originUrl,
       preferredControllerBase,
+      wsSupported: true,
+      isProduction: false,
     });
   });
 
