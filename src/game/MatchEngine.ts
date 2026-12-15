@@ -25,6 +25,7 @@ import {
   PENALTY_SPOT_X,
   PLAYER_RADIUS,
 } from './pitchConstants';
+import { computeCameraTarget } from './cameraRig';
 import { buildPlayerRig, PlayerRig } from './PlayerMesh';
 import { buildStadium, BuiltStadium } from './StadiumBuilder';
 import { createBallTexture, createShadowDiscTexture } from './textures';
@@ -171,6 +172,9 @@ export class MatchEngine {
   private clock = new THREE.Clock();
   private frameId = 0;
   private hudEmitTimer = 0;
+  private resizeObserver: ResizeObserver | null = null;
+  private lastViewportW = 0;
+  private lastViewportH = 0;
   private shadowTex: THREE.CanvasTexture;
   private ballTex!: THREE.CanvasTexture;
   private disposables: { dispose: () => void }[] = [];
@@ -196,13 +200,23 @@ export class MatchEngine {
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
     });
+    const isDay = settings.timeOfDay === 'day';
+    const skyColor = new THREE.Color(isDay ? '#7cc4fa' : '#060a14');
+
+    const rect = container.getBoundingClientRect();
+    const width = Math.max(2, Math.round(rect.width || container.clientWidth || window.innerWidth));
+    const height = Math.max(2, Math.round(rect.height || container.clientHeight || window.innerHeight));
+    this.lastViewportW = width;
+    this.lastViewportH = height;
+
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = settings.timeOfDay === 'day' ? 1.08 : 1.16;
+    this.renderer.toneMappingExposure = isDay ? 1.08 : 1.16;
+    this.renderer.setClearColor(skyColor, 1);
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.setSize(width, height, false);
 
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -210,10 +224,8 @@ export class MatchEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    const isDay = settings.timeOfDay === 'day';
-    const skyColor = new THREE.Color(isDay ? '#7cc4fa' : '#060a14');
     this.scene.background = skyColor;
-    this.scene.fog = new THREE.FogExp2(skyColor.getHex(), isDay ? 0.0022 : 0.0032);
+    this.scene.fog = new THREE.FogExp2(skyColor.getHex(), isDay ? 0.0018 : 0.0026);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -221,11 +233,9 @@ export class MatchEngine {
     this.disposables.push(envTex);
     pmrem.dispose();
 
-    const width = container.clientWidth || window.innerWidth;
-    const height = container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.5, 650);
-    this.camera.position.set(0, 24, 44);
-    _currentLook.set(0, 0.8, 0);
+    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.8, 850);
+    this.camera.position.set(0, 26, 45);
+    _currentLook.set(0, 0.6, 0);
     this.camera.lookAt(_currentLook);
 
     this.shadowTex = createShadowDiscTexture();
@@ -249,10 +259,12 @@ export class MatchEngine {
     this.setupWorld();
     this.setupPlayers();
     this.resetPositionsForKickoff('home');
+    this.updateCamera(0.016, true);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
+    this.renderer.render(this.scene, this.camera);
 
     this.bindEvents();
     soundEngine.setEnabled(settings.soundEnabled);
@@ -494,15 +506,45 @@ export class MatchEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('resize', this.handleResize);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.handleResize();
+      });
+      this.resizeObserver.observe(this.container);
+    }
+
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored, false);
   }
+
+  private handleContextLost = (e: Event) => {
+    e.preventDefault();
+  };
+
+  private handleContextRestored = () => {
+    if (this.destroyed) return;
+    this.lastViewportW = 0;
+    this.lastViewportH = 0;
+    this.handleResize();
+  };
 
   private handleResize = () => {
     if (this.destroyed) return;
-    const width = this.container.clientWidth || window.innerWidth;
-    const height = this.container.clientHeight || window.innerHeight;
+    const rect = this.container.getBoundingClientRect();
+    const width = Math.round(rect.width || this.container.clientWidth || window.innerWidth);
+    const height = Math.round(rect.height || this.container.clientHeight || window.innerHeight);
+
+    if (width < 2 || height < 2) return;
+    if (width === this.lastViewportW && height === this.lastViewportH) return;
+
+    this.lastViewportW = width;
+    this.lastViewportH = height;
+
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(width, height);
+    this.renderer.setSize(width, height, false);
+    this.renderer.render(this.scene, this.camera);
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -1651,31 +1693,41 @@ export class MatchEngine {
     }
   }
 
-  private updateCamera(dt: number) {
-    const preset = this.settings.cameraPreset;
-    const bx = this.ball.x;
-    const bz = this.ball.z;
+  private updateCamera(dt: number, snap = false) {
+    const camCfg = this.settings.camera;
+    const target = computeCameraTarget(
+      camCfg,
+      this.ball.x,
+      this.ball.z,
+      this.controlledPlayer.x,
+      this.controlledPlayer.z,
+    );
 
-    if (preset === 'broadcast') {
-      _camTargetPos.set(bx * 0.65, 29, 52 + bz * 0.22);
-      _camTargetLook.set(bx * 0.85, 0.5, bz * 0.42);
-    } else if (preset === 'dynamic') {
-      _camTargetPos.set(bx * 0.82 - 4, 15.5, 31 + bz * 0.35);
-      _camTargetLook.set(bx * 0.94, 1.0, bz * 0.55);
+    _camTargetPos.set(target.posX, target.posY, target.posZ);
+    _camTargetLook.set(target.lookX, target.lookY, target.lookZ);
+
+    if (snap) {
+      this.camera.position.copy(_camTargetPos);
+      _currentLook.copy(_camTargetLook);
+      this.camera.fov = target.fov;
+      this.camera.updateProjectionMatrix();
     } else {
-      // PES Wide (default iconic angle)
-      _camTargetPos.set(bx * 0.74, 21.5, 40 + bz * 0.28);
-      _camTargetLook.set(bx * 0.88, 0.8, bz * 0.48);
+      const posLambda = target.lambda;
+      const lookLambda = target.lambda + 1.4;
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, posLambda, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, posLambda, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, posLambda, dt);
+
+      _currentLook.x = THREE.MathUtils.damp(_currentLook.x, _camTargetLook.x, lookLambda, dt);
+      _currentLook.y = THREE.MathUtils.damp(_currentLook.y, _camTargetLook.y, lookLambda, dt);
+      _currentLook.z = THREE.MathUtils.damp(_currentLook.z, _camTargetLook.z, lookLambda, dt);
+
+      const nextFov = THREE.MathUtils.damp(this.camera.fov, target.fov, 6.5, dt);
+      if (Math.abs(this.camera.fov - nextFov) > 0.02) {
+        this.camera.fov = nextFov;
+        this.camera.updateProjectionMatrix();
+      }
     }
-
-    const lambda = 4.2;
-    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, lambda, dt);
-    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, lambda, dt);
-    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, lambda, dt);
-
-    _currentLook.x = THREE.MathUtils.damp(_currentLook.x, _camTargetLook.x, 5.5, dt);
-    _currentLook.y = THREE.MathUtils.damp(_currentLook.y, _camTargetLook.y, 5.5, dt);
-    _currentLook.z = THREE.MathUtils.damp(_currentLook.z, _camTargetLook.z, 5.5, dt);
 
     this.camera.lookAt(_currentLook);
   }
@@ -1744,9 +1796,14 @@ export class MatchEngine {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
 
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('resize', this.handleResize);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     soundEngine.stopCrowdAmbience();
 

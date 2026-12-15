@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Camera, Pause, Play, RotateCcw, Smartphone, Volume2, VolumeX, LogOut } from 'lucide-react';
 import { MatchEngine } from '../game/MatchEngine';
 import {
+  CameraSettings,
   ConnectedControllerInfo,
   ControllerInputState,
   MatchHudState,
@@ -9,6 +10,7 @@ import {
   MatchSettings,
   Team,
 } from '../types/game';
+import { CameraSettingsPanel, getCameraModeLabel } from './CameraSettingsPanel';
 import { TeamCrest } from './TeamCrest';
 
 interface MatchViewProps {
@@ -49,6 +51,7 @@ export function MatchView({
   const engineRef = useRef<MatchEngine | null>(null);
   const [matchKey, setMatchKey] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [showCameraSettings, setShowCameraSettings] = useState(false);
   const [hud, setHud] = useState<MatchHudState | null>(null);
 
   const syncRef = useRef(onSyncControllerState);
@@ -90,10 +93,14 @@ export function MatchView({
 
     const onEsc = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
-        setPaused((prev) => {
-          const next = !prev;
-          engine.setPaused(next);
-          return next;
+        setShowCameraSettings((open) => {
+          if (open) return false;
+          setPaused((prev) => {
+            const next = !prev;
+            engine.setPaused(next);
+            return next;
+          });
+          return false;
         });
       }
     };
@@ -124,16 +131,14 @@ export function MatchView({
     setMatchKey((k) => k + 1);
   };
 
-  const cycleCamera = () => {
-    const order: MatchSettings['cameraPreset'][] = ['pes_wide', 'broadcast', 'dynamic'];
-    const idx = order.indexOf(settings.cameraPreset);
-    onUpdateSettings({ ...settings, cameraPreset: order[(idx + 1) % order.length] });
+  const handleCameraChange = (nextCamera: CameraSettings) => {
+    onUpdateSettings({ ...settings, camera: nextCamera });
   };
 
   return (
-    <div className="relative w-full h-full bg-[#080B12] overflow-hidden">
-      {/* Dedicated WebGL Mount */}
-      <div ref={mountRef} className="w-full h-full" />
+    <div className="relative w-full h-full bg-[#080B12] overflow-hidden select-none">
+      {/* Dedicated Full-Viewport WebGL Mount */}
+      <div ref={mountRef} className="absolute inset-0 w-full h-full" />
 
       {/* Broadcast Scorebug (Top Left) */}
       {hud && (
@@ -180,11 +185,17 @@ export function MatchView({
           <span className="font-mono-tabular">{controllers.length} HP</span>
         </button>
         <button
-          onClick={cycleCamera}
-          className="p-2 bg-[#080B12]/90 hover:bg-slate-800 border border-slate-700/80 rounded-lg text-slate-200 cursor-pointer"
-          title="Switch Camera"
+          onClick={() => setShowCameraSettings((v) => !v)}
+          className={`px-3 py-2 border rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            showCameraSettings
+              ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+              : 'bg-[#080B12]/90 hover:bg-slate-800 border-slate-700/80 text-slate-200'
+          }`}
+          title="Camera Settings"
         >
           <Camera className="w-4 h-4" />
+          <span className="hidden sm:inline">{getCameraModeLabel(settings.camera.mode).replace(' Camera', '')}</span>
+          <span className="sm:hidden">Cam</span>
         </button>
         <button
           onClick={() => onUpdateSettings({ ...settings, soundEnabled: !settings.soundEnabled })}
@@ -201,6 +212,15 @@ export function MatchView({
           <span>Pause</span>
         </button>
       </div>
+
+      {/* PES 2021-Style Non-Blocking Camera Settings Menu */}
+      {showCameraSettings && (
+        <CameraSettingsPanel
+          camera={settings.camera}
+          onChange={handleCameraChange}
+          onClose={() => setShowCameraSettings(false)}
+        />
+      )}
 
       {/* Center Broadcast Banner (GOAL, KICK OFF, CORNER, PENALTY) */}
       {hud?.bannerText && hud.phase !== 'halftime' && hud.phase !== 'fulltime' && (

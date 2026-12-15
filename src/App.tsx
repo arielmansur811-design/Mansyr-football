@@ -6,6 +6,7 @@ import { MobileController } from './components/MobileController';
 import { STADIUMS } from './data/stadiums';
 import { INITIAL_TEAMS } from './data/teams';
 import { useHostSocket } from './hooks/useHostSocket';
+import { loadCameraSettings, saveCameraSettings } from './services/cameraStorage';
 import { TransportMode } from './services/networkConfig';
 import { ControllerInputState, MatchMode, MatchSettings, Team } from './types/game';
 
@@ -44,14 +45,19 @@ function DesktopGameApp() {
   const [teams, setTeams] = useState<Team[]>(INITIAL_TEAMS);
   const [homeTeam, setHomeTeam] = useState<Team>(INITIAL_TEAMS[0]);
   const [awayTeam, setAwayTeam] = useState<Team>(INITIAL_TEAMS[1]);
-  const [settings, setSettings] = useState<MatchSettings>({
+  const [settings, setSettings] = useState<MatchSettings>(() => ({
     durationMinutes: 5,
     timeOfDay: 'night',
     difficulty: 'regular',
     stadiumId: STADIUMS[0].id,
-    cameraPreset: 'pes_wide',
+    camera: loadCameraSettings(),
     soundEnabled: true,
-  });
+  }));
+
+  const handleUpdateSettings = useCallback((next: MatchSettings) => {
+    setSettings(next);
+    saveCameraSettings(next.camera);
+  }, []);
 
   const [inMatch, setInMatch] = useState(false);
   const [matchMode, setMatchMode] = useState<MatchMode>('kickoff');
@@ -98,7 +104,7 @@ function DesktopGameApp() {
           registerRemoteInputListener={registerRemoteInputListener}
           onSyncControllerState={sendMatchState}
           onHapticEvent={sendHaptic}
-          onUpdateSettings={setSettings}
+          onUpdateSettings={handleUpdateSettings}
           onOpenControllerModal={() => setShowControllerModal(true)}
           onExitMatch={() => setInMatch(false)}
         />
@@ -114,7 +120,7 @@ function DesktopGameApp() {
           onSelectHomeTeam={setHomeTeam}
           onSelectAwayTeam={setAwayTeam}
           onAddTeam={(team) => setTeams((prev) => [...prev, team])}
-          onUpdateSettings={setSettings}
+          onUpdateSettings={handleUpdateSettings}
           onStartMatch={handleStartMatch}
           onOpenControllerModal={() => setShowControllerModal(true)}
         />

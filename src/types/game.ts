@@ -64,12 +64,39 @@ export type TimeOfDay = 'day' | 'night';
 export type DifficultyLevel = 'amateur' | 'regular' | 'professional' | 'legend';
 export type MatchMode = 'kickoff' | 'training';
 
+export type CameraMode =
+  | 'pes_broadcast'
+  | 'wide'
+  | 'stadium'
+  | 'dynamic'
+  | 'player';
+
+export interface CameraSettings {
+  mode: CameraMode;
+  zoom: number;         // 0..10 (default 5)
+  height: number;       // 0..10 (default 5)
+  angle: number;        // 0..10 (default 5)
+  speed: number;        // 1..10 (default 6)
+  followBall: boolean;  // default true
+  followPlayer: boolean;// default false
+}
+
+export const DEFAULT_CAMERA_SETTINGS: CameraSettings = {
+  mode: 'wide',
+  zoom: 5,
+  height: 5,
+  angle: 5,
+  speed: 6,
+  followBall: true,
+  followPlayer: false,
+};
+
 export interface MatchSettings {
   durationMinutes: 3 | 5 | 8 | 10;
   timeOfDay: TimeOfDay;
   difficulty: DifficultyLevel;
   stadiumId: string;
-  cameraPreset: 'pes_wide' | 'broadcast' | 'dynamic';
+  camera: CameraSettings;
   soundEnabled: boolean;
 }
 

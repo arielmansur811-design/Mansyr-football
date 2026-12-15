@@ -205,9 +205,9 @@ export function buildStadium(
     metalness: 0.15,
   });
   const roofMat = new THREE.MeshStandardMaterial({
-    color: '#e2e8f0',
-    roughness: 0.45,
-    metalness: 0.4,
+    color: '#334155',
+    roughness: 0.55,
+    metalness: 0.45,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: stadium.accentColor,
@@ -216,8 +216,8 @@ export function buildStadium(
   });
   disposables.push(standMat, roofMat, accentMat);
 
-  // Build 4 stands with 3 stepped tiers + roof canopy
-  const createStand = (length: number, distFromCenter: number, rotY: number) => {
+  // Build 4 stands with 3 stepped tiers + roof canopy (camera-side +Z stand omits overhanging roof so broadcast cams never clip)
+  const createStand = (length: number, distFromCenter: number, rotY: number, includeRoof: boolean) => {
     const standGroup = new THREE.Group();
     standGroup.rotation.y = rotY;
 
@@ -230,28 +230,31 @@ export function buildStadium(
       disposables.push(tierGeo);
     }
 
-    // Accent fascia beam
-    const fasciaGeo = new THREE.BoxGeometry(length + 2, 0.8, 0.6);
-    const fascia = new THREE.Mesh(fasciaGeo, accentMat);
-    fascia.position.set(0, 14.8, distFromCenter + 1.5);
-    standGroup.add(fascia);
-    disposables.push(fasciaGeo);
+    if (includeRoof) {
+      // Accent fascia beam
+      const fasciaGeo = new THREE.BoxGeometry(length + 2, 0.8, 0.6);
+      const fascia = new THREE.Mesh(fasciaGeo, accentMat);
+      fascia.position.set(0, 14.8, distFromCenter + 1.5);
+      standGroup.add(fascia);
+      disposables.push(fasciaGeo);
 
-    // Roof canopy
-    const roofGeo = new THREE.BoxGeometry(length + 4, 0.7, 20);
-    const roof = new THREE.Mesh(roofGeo, roofMat);
-    roof.position.set(0, 18.2, distFromCenter + 8.5);
-    roof.rotation.x = 0.12;
-    standGroup.add(roof);
-    disposables.push(roofGeo);
+      // Roof canopy
+      const roofGeo = new THREE.BoxGeometry(length + 4, 0.7, 20);
+      const roof = new THREE.Mesh(roofGeo, roofMat);
+      roof.position.set(0, 18.2, distFromCenter + 8.5);
+      roof.rotation.x = 0.12;
+      standGroup.add(roof);
+      disposables.push(roofGeo);
+    }
 
     group.add(standGroup);
   };
 
-  createStand(126, 44, 0);
-  createStand(126, 44, Math.PI);
-  createStand(88, 63, Math.PI / 2);
-  createStand(88, 63, -Math.PI / 2);
+  // +Z camera stand pushed cleanly back without overhanging roof so broadcast/stadium cams stay 100% unobstructed
+  createStand(126, 48, 0, false);
+  createStand(126, 44, Math.PI, true);
+  createStand(88, 63, Math.PI / 2, true);
+  createStand(88, 63, -Math.PI / 2, true);
 
   // 8. Four Stadium Floodlight Towers
   const towerGeo = new THREE.CylinderGeometry(0.7, 1.1, 32, 8);
@@ -323,7 +326,7 @@ export function buildStadium(
     }
   };
 
-  populateStandCrowd(118, 44, 0, 620, true);
+  populateStandCrowd(118, 48, 0, 620, true);
   populateStandCrowd(118, 44, Math.PI, 620, true);
   populateStandCrowd(82, 63, Math.PI / 2, 460, false);
   populateStandCrowd(82, 63, -Math.PI / 2, 460, true);
