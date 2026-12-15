@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "wifi": "tsx scripts/wifi-server.ts",
+    "companion": "node companion/local-wifi-companion.mjs",
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",

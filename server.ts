@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
@@ -14,12 +15,36 @@ import {
   sanitizeCode,
   verifySocketMember,
 } from './server/roomService';
+import {
+  AutoWifiSnapshot,
+  detectAutoWifi,
+  WifiNetworkMonitor,
+} from './server/wifiDetector';
 import realtimeAuthHandler from './api/realtime-auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+export function resolveConfiguredPort(overridePort?: number): number {
+  if (overridePort && Number.isInteger(overridePort) && overridePort > 0 && overridePort <= 65535) {
+    return overridePort;
+  }
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice(7));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+    }
+    if (arg === '--port' && process.argv[i + 1]) {
+      const parsed = Number(process.argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+    }
+  }
+  const envPort = Number(process.env.WIFI_PORT || process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+  return 3000;
+}
+
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 interface ControllerClient {
@@ -64,25 +89,26 @@ function generateRoomCode(): string {
   return String(crypto.randomInt(10000, 99999));
 }
 
-function getLocalIPv4Addresses(): string[] {
-  const interfaces = os.networkInterfaces();
-  const candidates: { address: string; priority: number }[] = [];
+export function getNetworkAdapters() {
+  return detectAutoWifi().adapters.map(({ name, address, type }) => ({ name, address, type }));
+}
 
-  for (const [name, addrs] of Object.entries(interfaces)) {
-    if (!addrs) continue;
-    for (const iface of addrs) {
-      if (iface.family !== 'IPv4' || iface.internal) continue;
-      let priority = 3;
-      if (iface.address.startsWith('192.168.')) priority = 1;
-      else if (iface.address.startsWith('10.')) priority = 2;
-      else if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(iface.address)) priority = 2;
-      if (/wi-fi|wlan|eth|en0|en1/i.test(name)) priority -= 0.5;
-      candidates.push({ address: iface.address, priority });
-    }
-  }
+export function getLocalIPv4Addresses(): string[] {
+  return detectAutoWifi().adapters.map((a) => a.address);
+}
 
-  candidates.sort((a, b) => a.priority - b.priority);
-  return candidates.map((c) => c.address);
+function isPrivateOrLocalHostHeader(hostHeader: string): boolean {
+  const bare = hostHeader.replace(/:\d+$/, '').toLowerCase();
+  return (
+    bare === 'localhost' ||
+    bare === '127.0.0.1' ||
+    bare === '0.0.0.0' ||
+    bare === '::1' ||
+    bare === '[::1]' ||
+    bare.startsWith('192.168.') ||
+    bare.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(bare)
+  );
 }
 
 function safeSend(ws: WebSocket | null | undefined, payload: unknown) {
@@ -118,52 +144,131 @@ function broadcastRoomStatus(room: Room) {
   }
 }
 
-async function startServer() {
+export async function startServer(
+  overridePort?: number,
+  options?: { interfacesProvider?: () => ReturnType<typeof os.networkInterfaces> },
+) {
+  const PORT = resolveConfiguredPort(overridePort);
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json());
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, rooms: rooms.size });
+  const hostWsSet = new Set<WebSocket>();
+  const wifiMonitor = new WifiNetworkMonitor(options?.interfacesProvider);
+  wifiMonitor.start(2000);
+
+  const buildLocalNetworkPayload = (snapshot: AutoWifiSnapshot, originUrl = '') => {
+    const localIps = snapshot.adapters.map((a) => a.address);
+    const primaryLanIp = snapshot.localIp;
+    const lanUrl = primaryLanIp ? `http://${primaryLanIp}:${PORT}` : null;
+    return {
+      port: PORT,
+      listenHost: '0.0.0.0',
+      serverStatus: 'RUNNING' as const,
+      wifiStatus: snapshot.wifiStatus,
+      detectedInterface: snapshot.detectedInterface,
+      interfaceType: snapshot.interfaceType,
+      localIp: primaryLanIp,
+      localIps,
+      adapters: snapshot.adapters,
+      primaryLanIp,
+      lanUrl,
+      originUrl,
+      preferredControllerBase: lanUrl || '',
+      wsSupported: true,
+      isLocalServer: true,
+      isProduction: false,
+      updatedAt: snapshot.updatedAt,
+    };
+  };
+
+  wifiMonitor.onChange((snapshot) => {
+    // 1. Safely disconnect old phone sessions so they reconnect cleanly on new Wi-Fi
+    for (const room of rooms.values()) {
+      let hadControllers = false;
+      for (const [cid, ctrl] of Array.from(room.controllers.entries())) {
+        hadControllers = true;
+        safeSend(ctrl.ws, {
+          type: 'controller:network-changed',
+          message: 'Jaringan Wi-Fi laptop berubah. Silakan pindai ulang QR atau hubungkan ulang.',
+        });
+        try {
+          ctrl.ws.close(4001, 'Wi-Fi network changed');
+        } catch {
+          // ignore
+        }
+        room.controllers.delete(cid);
+      }
+      if (hadControllers) {
+        broadcastRoomStatus(room);
+      }
+    }
+
+    // 2. Push fresh IP + interface + Wi-Fi status to Laptop Host UI immediately
+    const payload = buildLocalNetworkPayload(snapshot);
+    for (const hostWs of hostWsSet) {
+      safeSend(hostWs, { type: 'network:changed', network: payload });
+    }
   });
 
-  app.get('/api/network-info', (req, res) => {
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Access-Control-Request-Private-Network',
+    );
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, serverStatus: 'RUNNING', rooms: rooms.size, port: PORT, host: '0.0.0.0' });
+  });
+
+  const handleNetworkInfo = (req: express.Request, res: express.Response) => {
     const hostHeader = String((req.headers['x-forwarded-host'] as string) || req.headers.host || '').split(',')[0].trim();
-    const isLocalHost = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(hostHeader);
-    const forwardedProto = String((req.headers['x-forwarded-proto'] as string) || req.protocol || 'https').split(',')[0].trim();
-    const proto = !isLocalHost || IS_PROD ? 'https' : forwardedProto;
+    const isCloudHosted =
+      !options?.interfacesProvider &&
+      Boolean(process.env.K_SERVICE || process.env.VERCEL || process.env.FLY_APP_NAME);
+    const isLocalHost = isPrivateOrLocalHostHeader(hostHeader);
+    const isLocalServer = !isCloudHosted && isLocalHost;
+    const forwardedProto = String((req.headers['x-forwarded-proto'] as string) || req.protocol || 'http').split(',')[0].trim();
+    const proto = isLocalServer ? (forwardedProto === 'https' ? 'https' : 'http') : 'https';
     const originUrl = hostHeader ? `${proto}://${hostHeader}` : '';
 
-    if (IS_PROD || !isLocalHost) {
+    if (!isLocalServer) {
       res.json({
         port: PORT,
+        listenHost: '0.0.0.0',
+        serverStatus: 'RUNNING',
+        wifiStatus: 'DISCONNECTED',
+        detectedInterface: null,
+        interfaceType: null,
+        localIp: null,
         localIps: [],
+        adapters: [],
         primaryLanIp: null,
         lanUrl: null,
         originUrl,
         preferredControllerBase: originUrl,
         wsSupported: true,
+        isLocalServer: false,
         isProduction: true,
       });
       return;
     }
 
-    const localIps = getLocalIPv4Addresses();
-    const primaryLanIp = localIps[0] ?? null;
-    const lanUrl = primaryLanIp ? `http://${primaryLanIp}:${PORT}` : null;
-    const preferredControllerBase = lanUrl || originUrl;
+    const { snapshot } = wifiMonitor.refresh();
+    res.json(buildLocalNetworkPayload(snapshot, originUrl));
+  };
 
-    res.json({
-      port: PORT,
-      localIps,
-      primaryLanIp,
-      lanUrl,
-      originUrl,
-      preferredControllerBase,
-      wsSupported: true,
-      isProduction: false,
-    });
-  });
+  app.get('/api/network-info', handleNetworkInfo);
+  app.get('/wifi/status', handleNetworkInfo);
 
   app.get('/api/realtime-auth', (req, res) => {
     void realtimeAuthHandler(req, res);
@@ -287,7 +392,12 @@ async function startServer() {
 
         role = 'host';
         roomCode = code;
-        safeSend(ws, { type: 'host:registered', code });
+        hostWsSet.add(ws);
+        safeSend(ws, {
+          type: 'host:registered',
+          code,
+          network: buildLocalNetworkPayload(wifiMonitor.getSnapshot()),
+        });
         broadcastRoomStatus(room);
         return;
       }
@@ -623,10 +733,16 @@ async function startServer() {
       }
     }, 15000);
 
-    ws.on('close', () => clearInterval(interval));
+    ws.on('close', () => {
+      hostWsSet.delete(ws);
+      clearInterval(interval);
+    });
   });
 
-  if (!IS_PROD) {
+  const distDir = path.resolve(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (!IS_PROD || !hasBuiltDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -637,20 +753,38 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    const ips = getLocalIPv4Addresses();
-    console.log(`FOOTBALL LEGENDS 2026 Server running at http://localhost:${PORT}`);
-    if (ips.length > 0) {
-      console.log(`Local Wi-Fi Controller URL: http://${ips[0]}:${PORT}/controller`);
-    }
+  server.on('close', () => {
+    wifiMonitor.stop();
+  });
+
+  return new Promise<http.Server>((resolve) => {
+    server.listen(PORT, '0.0.0.0', () => {
+      const snap = wifiMonitor.getSnapshot();
+      console.log(`FOOTBALL LEGENDS 2026 Server listening on 0.0.0.0:${PORT}`);
+      console.log(`Wi-Fi Status      : ${snap.wifiStatus}`);
+      console.log(`Network Interface : ${snap.detectedInterface || 'Belum terdeteksi'}`);
+      console.log(`Local IPv4        : ${snap.localIp || 'Belum terdeteksi'}`);
+      if (snap.localIp) {
+        console.log(`Controller P1 URL : http://${snap.localIp}:${PORT}/controller?slot=1`);
+        console.log(`Controller P2 URL : http://${snap.localIp}:${PORT}/controller?slot=2`);
+      }
+      resolve(server);
+    });
   });
 }
 
-startServer();
+const isDirectEntry =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectEntry) {
+  void startServer();
+}

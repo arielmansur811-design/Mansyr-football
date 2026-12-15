@@ -336,9 +336,16 @@ export function MobileController({
       const openTimeout = window.setTimeout(() => {
         if (!opened && !unmountedRef.current && !manualStopRef.current) {
           ws.close();
-          connectViaCloudWss(cleanCode);
+          if (initialMode === 'ws') {
+            setConnStatus('DISCONNECTED');
+            reconnectTimerRef.current = window.setTimeout(() => {
+              connectViaDirectWs(cleanCode);
+            }, 1500);
+          } else {
+            connectViaCloudWss(cleanCode);
+          }
         }
-      }, 2400);
+      }, 2600);
 
       ws.onopen = () => {
         opened = true;
@@ -389,6 +396,11 @@ export function MobileController({
             stopConnectionCleanly(
               msg.message || 'Koneksi controller diputus oleh Host Laptop.',
             );
+          } else if (msg.type === 'controller:network-changed') {
+            stopConnectionCleanly(
+              msg.message ||
+                'Jaringan Wi-Fi laptop berubah. Pindai ulang QR Code baru dari layar laptop untuk reconnect.',
+            );
           } else if (msg.type === 'match:state' && msg.state) {
             setMatchBanner(msg.state);
           } else if (msg.type === 'controller:haptic') {
@@ -407,21 +419,34 @@ export function MobileController({
         if (!opened && !unmountedRef.current && !manualStopRef.current) {
           clearTimeout(openTimeout);
           ws.close();
-          connectViaCloudWss(cleanCode);
+          if (initialMode === 'ws') {
+            setConnStatus('DISCONNECTED');
+            reconnectTimerRef.current = window.setTimeout(() => {
+              connectViaDirectWs(cleanCode);
+            }, 1500);
+          } else {
+            connectViaCloudWss(cleanCode);
+          }
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         clearTimeout(openTimeout);
         if (unmountedRef.current || manualStopRef.current) return;
         if (activeModeRef.current !== 'ws') return;
+        if (ev.code === 4001) {
+          stopConnectionCleanly(
+            'Jaringan Wi-Fi laptop berubah. Pindai ulang QR Code baru dari layar laptop untuk reconnect.',
+          );
+          return;
+        }
         setConnStatus('DISCONNECTED');
         reconnectTimerRef.current = window.setTimeout(() => {
           connectViaDirectWs(cleanCode);
-        }, 1800);
+        }, 1600);
       };
     },
-    [connectViaCloudWss, stopConnectionCleanly],
+    [connectViaCloudWss, initialMode, stopConnectionCleanly],
   );
 
   const connectToRoom = useCallback(
@@ -583,7 +608,9 @@ export function MobileController({
                   FOOTBALL LEGENDS <span className="text-cyan-400">CONTROLLER</span>
                 </h1>
                 <p className="text-xs text-slate-400">
-                  Masukkan Room Code & pilih slot stik HP
+                  {activeModeRef.current === 'ws' && typeof window !== 'undefined'
+                    ? `Local Wi-Fi Server · ${window.location.host}`
+                    : 'Masukkan Room Code & pilih slot stik HP'}
                 </p>
               </div>
             </div>
@@ -736,6 +763,9 @@ export function MobileController({
             }`}
           >
             P{slot} · {isP1 ? 'HOME' : 'AWAY'}
+          </span>
+          <span className="hidden md:inline-block px-1.5 py-0.5 rounded font-mono-tabular text-[10px] font-bold bg-slate-800 text-slate-300 shrink-0">
+            {activeModeRef.current === 'ws' ? 'WIFI' : 'CLOUD'}
           </span>
 
           {connStatus === 'CONNECTED' ? (

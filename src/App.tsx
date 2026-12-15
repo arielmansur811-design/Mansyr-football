@@ -135,8 +135,13 @@ function DesktopGameApp() {
     sessionId,
     transportMode,
     connectionStatus,
+    serverStatus,
+    networkChangeNotice,
+    clearNetworkChangeNotice,
     controllers,
     netInfo,
+    switchTransportMode,
+    refreshNetworkInfo,
     sendMatchState,
     sendHaptic,
     disconnectController,
@@ -312,9 +317,14 @@ function DesktopGameApp() {
             sessionId={sessionId}
             transportMode={transportMode}
             connectionStatus={connectionStatus}
+            serverStatus={serverStatus}
+            networkChangeNotice={networkChangeNotice}
             netInfo={netInfo}
             controllers={controllers}
             inMatch
+            onSwitchTransportMode={switchTransportMode}
+            onRefreshNetworkInfo={refreshNetworkInfo}
+            onClearNetworkChangeNotice={clearNetworkChangeNotice}
             onDisconnectController={disconnectController}
             onClose={() => setShowControllerModal(false)}
           />
@@ -346,9 +356,14 @@ function DesktopGameApp() {
             sessionId={sessionId}
             transportMode={transportMode}
             connectionStatus={connectionStatus}
+            serverStatus={serverStatus}
+            networkChangeNotice={networkChangeNotice}
             netInfo={netInfo}
             controllers={controllers}
             inMatch
+            onSwitchTransportMode={switchTransportMode}
+            onRefreshNetworkInfo={refreshNetworkInfo}
+            onClearNetworkChangeNotice={clearNetworkChangeNotice}
             onDisconnectController={disconnectController}
             onClose={() => setShowControllerModal(false)}
           />
@@ -570,10 +585,15 @@ function DesktopGameApp() {
           sessionId={sessionId}
           transportMode={transportMode}
           connectionStatus={connectionStatus}
+          serverStatus={serverStatus}
+          networkChangeNotice={networkChangeNotice}
           netInfo={netInfo}
           controllers={controllers}
           inMatch={false}
           onStartMatch={() => handleStartMatch('kickoff')}
+          onSwitchTransportMode={switchTransportMode}
+          onRefreshNetworkInfo={refreshNetworkInfo}
+          onClearNetworkChangeNotice={clearNetworkChangeNotice}
           onDisconnectController={disconnectController}
           onClose={() => setShowControllerModal(false)}
         />
